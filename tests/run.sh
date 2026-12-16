@@ -7,18 +7,32 @@
 # fake process name, and the update settings go to a preferences file inside
 # the scratch folder (never to your real Preferences folder).
 #
+# It fails closed. It first tests its own guards (tests/lib.sh) and stops if
+# any of them lets a write through. Then every write it makes, and every
+# LIFEBOAT_* setting, is checked to be inside the scratch folder, and any setup
+# failure stops the run.
+#
 # The genuine Arc release is needed for the signature checks. Pass a local copy
 # of the public release zip, or the harness downloads it (about 430 MB):
 #
 #   LIFEBOAT_RELEASE_ZIP=~/Downloads/Arc-1.167.1-88217.zip bash tests/run.sh
 #
-# Takes several minutes (three full installs). Nothing is deleted: the scratch
-# folder's path is printed at the end.
-set -uo pipefail
+# Only the guard self-tests (a few seconds, no download):
+#
+#   bash tests/run.sh --guards-only
+#
+# Takes several minutes (four installs). Nothing is deleted: the scratch
+# folders' paths are printed at the end.
+set -euo pipefail
+trap 'echo "STOPPED: line $LINENO failed (exit $?)." >&2' ERR
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
+HERE="$(cd "$(dirname "$0")" && pwd -P)"
 LB="$HERE/../lifeboat"
-T="$(mktemp -d "${TMPDIR:-/tmp}/lifeboat-tests.XXXXXX")"
+LIB="$HERE/lib.sh"
+CHILD="$HERE/guard-child.sh"
+[[ -f "$LB" && -f "$LIB" && -f "$CHILD" ]] || { echo "STOPPED: lifeboat or test files missing." >&2; exit 3; }
+source "$LIB"
+unset T LIFEBOAT_TEST_CONFIRM_HOOK
 PASS=0
 FAIL=0
 
@@ -30,58 +44,128 @@ check() { # check <name> <command...>
 has() { grep -q -- "$2" "$1"; }
 lacks() { ! grep -q -- "$2" "$1"; }
 same() { cmp -s "$1" "$2"; }
-nothing_matches() { local p; for p in "$@"; do [[ -e "$p" ]] && return 1; done; return 0; }
+fails() { ! "$@"; }
+nothing_matches() { local p; for p in "$@"; do if [[ -e "$p" ]]; then return 1; fi; done; return 0; }
+first_match() { local p; for p in "$@"; do if [[ -e "$p" ]]; then printf '%s\n' "$p"; return 0; fi; done; return 0; }
 
-# --- Environment -----------------------------------------------------------------------
-export HOME="$T/home"
-export TMPDIR="$T/tmp"
-export LIFEBOAT_APP="$T/Applications/Arc.app"
-export LIFEBOAT_DATA="$T/data"
-export LIFEBOAT_PREFS_DOMAIN="$T/prefs/lifeboat-test"   # an absolute path: a plist in the scratch folder
-export LIFEBOAT_PROCESS="LbFake$$"          # stays under 16 characters
-export LIFEBOAT_TRASH_DIR="$T/trash"
+# --- 0. Guard self-tests (no real paths; nothing outside their own folder) --------------------
+# G is the self-tests' own folder. The sentinel sits in G, outside each child's
+# scratch folder (which the child allocates under G/tmp) but inside the temp
+# folder. Every refusing scenario must stop with exit 3, say why, and leave the
+# sentinel byte for byte as it was.
+G="$(t_alloc_root lifeboat-guards)" || exit 3
+T="$G"                       # only so the guards allow writing the self-tests' own files
+g_mkdir "$G/tmp" "$G/logs"
+SENT="$G/sentinel"
+printf 'sentinel %s\n' "$RANDOM$RANDOM" | g_write "$SENT"
+g_cp "$SENT" "$G/sentinel.pristine"
+guard_case() { # guard_case <scenario> <expected text>
+  local rc=0 log="$G/logs/$1"
+  inside_T "$log"
+  TMPDIR="$G/tmp" bash "$CHILD" "$LIB" "$SENT" "$1" > "$log" 2>&1 || rc=$?
+  if [[ "$rc" == 3 ]] && has "$log" "STOPPED (test guard): $2" && same "$SENT" "$G/sentinel.pristine"; then
+    PASS=$((PASS + 1)); printf 'PASS  guard: %s stops before any write\n' "$1"
+  else
+    FAIL=$((FAIL + 1)); printf 'FAIL  guard: %s (exit %s, see %s)\n' "$1" "$rc" "$log"
+  fi
+}
+guard_case alloc-fails       "could not create the scratch folder"
+guard_case alloc-empty       "the scratch folder path is empty"
+guard_case alloc-outside     "the scratch folder is not directly under"
+guard_case alloc-root        "the scratch folder is not directly under"
+guard_case alloc-relative    "the scratch folder path is not absolute"
+guard_case missing-backup    "no complete backup"
+guard_case empty-backup-path "empty path"
+guard_case write-outside     "outside the scratch folder"
+guard_case move-outside      "outside the scratch folder"
+guard_case dotdot            "path has . or .. parts"
+guard_case symlink-leaf      "path is a symlink"
+guard_case symlink-folder    "outside the scratch folder"
+guard_case env-app-unset     "empty path"
+guard_case env-app-outside   "outside the scratch folder"
+guard_case env-home          "outside the scratch folder"
+guard_case env-prefs         "LIFEBOAT_PREFS_DOMAIN is not a scratch path"
+guard_case env-process       "LIFEBOAT_PROCESS is not the fake process"
+inside_T "$G/logs/control"
+rc=0; TMPDIR="$G/tmp" bash "$CHILD" "$LIB" "$SENT" control > "$G/logs/control" 2>&1 || rc=$?
+check "guard: control write inside the scratch folder goes through" \
+  bash -c '[[ "$1" == 0 ]] && grep -q "control ok" "$2" && cmp -s "$3" "$4"' _ "$rc" "$G/logs/control" "$SENT" "$G/sentinel.pristine"
+if [[ "$FAIL" != 0 ]]; then
+  echo "STOPPED: a guard self-test failed, so the main tests did not run. Logs: $G/logs" >&2
+  exit 3
+fi
+unset T
+if [[ "${1:-}" == --guards-only ]]; then
+  echo
+  echo "$PASS passed, $FAIL failed (guard self-tests only). Folder: $G"
+  exit 0
+fi
+
+# --- Scratch environment -------------------------------------------------------------------
+t_setup_scratch                      # sets and checks T, HOME, TMPDIR and every LIFEBOAT_* path
 FAKE="$T/bin/$LIFEBOAT_PROCESS"
-mkdir -p "$HOME" "$TMPDIR" "$T/prefs" "$T/Applications" "$T/bin" "$T/trash" "$T/fixture" "$T/aside" "$T/logs"
-ln -s /bin/sleep "$FAKE"
+g_ln /bin/sleep "$FAKE"
+export LIB LB FAKE
 start_fake_arc() { "$FAKE" 600 & FAKE_PID=$!; sleep 0.3; }
-stop_fake_arc() { kill "$FAKE_PID" 2>/dev/null; wait "$FAKE_PID" 2>/dev/null; return 0; }
+stop_fake_arc() { kill "$FAKE_PID" 2>/dev/null || true; wait "$FAKE_PID" 2>/dev/null || true; }
 
 ZIP="${LIFEBOAT_RELEASE_ZIP:-}"
 if [[ -z "$ZIP" ]]; then
   ZIP="$T/fixture/Arc-1.167.1-88217.zip"
+  inside_T "$ZIP"
   echo "Downloading the public Arc release for the signature checks..."
-  curl -fL --progress-bar -o "$ZIP" https://releases.arc.net/release/Arc-1.167.1-88217.zip || exit 2
+  curl -fL --progress-bar -o "$ZIP" https://releases.arc.net/release/Arc-1.167.1-88217.zip
 fi
+[[ -f "$ZIP" ]] || t_fatal "no release zip at $ZIP"
 export LIFEBOAT_RELEASE_ZIP="$ZIP"
-ditto -x -k "$ZIP" "$T/fixture/unpacked"
+g_unzip "$ZIP" "$T/fixture/unpacked"
 GENUINE="$T/fixture/unpacked/Arc.app"
+[[ -d "$GENUINE" ]] || t_fatal "the release zip held no Arc.app"
+export GENUINE
 
-# Synthetic sidebar: 3 spaces, 12 items, an old-server sync memory.
+# Synthetic sidebar: <spaces> spaces, <items> items, an old-server sync memory.
 make_sidebar() { # make_sidebar <file> <spaces> <items>
   local f="$1" s="$2" i="$3" k spaces="" items=""
   for ((k = 1; k <= s; k++)); do spaces+="\"s$k\",{\"id\":\"s$k\",\"title\":\"Space $k\"},"; done
   for ((k = 1; k <= i; k++)); do items+="\"i$k\",{\"id\":\"i$k\",\"title\":\"Item $k\"},"; done
   printf '{"sidebar":{"containers":[{"global":{}},{"spaces":[%s],"items":[%s],"topAppsContainerIDs":[]}]},"firebaseSyncState":{"syncData":{"orderedSpaceIDs":{"value":["s1"]},"spaceModels":["x"],"items":["y"]},"lastSyncedTimestamp":12345},"sidebarSyncState":{},"version":1}\n' \
-    "${spaces%,}" "${items%,}" > "$f"
+    "${spaces%,}" "${items%,}" | g_write "$f"
 }
-mkdir -p "$LIFEBOAT_DATA/User Data/Default"
-echo "synthetic" > "$LIFEBOAT_DATA/User Data/Default/Login Data"
+g_mkdir "$LIFEBOAT_DATA/User Data/Default"
+echo "synthetic" | g_write "$LIFEBOAT_DATA/User Data/Default/Login Data"
 make_sidebar "$LIFEBOAT_DATA/StorableSidebar.json" 3 12
-ditto "$GENUINE" "$LIFEBOAT_APP"
+g_ditto "$GENUINE" "$LIFEBOAT_APP"
 
 # Synthetic Firebase config (suffixed name, as browsers save repeat downloads).
 CFG="$T/GoogleService-Info (1).plist"
+inside_T "$CFG"
 plutil -create xml1 "$CFG"
 plutil -insert BUNDLE_ID -string company.thebrowser.Browser "$CFG"
 plutil -insert PROJECT_ID -string lifeboat-test-project "$CFG"
 plutil -insert API_KEY -string synthetic "$CFG"
+export CFG
 
-lb() { bash "$LB" "$@"; }
-# Run functions from the script directly (with overrides) in a subshell.
-lbsh() { ( export LIFEBOAT_NO_MAIN=1; source "$LB"; set -euo pipefail; eval "$1" ) ; }
-sidebar_check() { ( export LIFEBOAT_NO_MAIN=1; source "$LB"; sidebar_js check "$1" ); }
-backups() { local d n=0; for d in "$HOME"/Arc-Lifeboat-Backup-*; do [[ -f "$d/LIFEBOAT-BACKUP-COMPLETE" ]] && n=$((n + 1)); done; echo "$n"; }
+# run_lb <log> <args...>: run lifeboat (settings checked first); output to logs/<log>.
+run_lb() {
+  local log="$T/logs/$1"; shift
+  t_guard_env; inside_T "$log"
+  bash "$LB" "$@" > "$log" 2>&1 || true
+}
+# sourced <code>: run lifeboat's functions (with overrides) in a separate bash.
+sourced() {
+  t_guard_env
+  bash -c 'export LIFEBOAT_NO_MAIN=1; source "$1"; source "$2"; set -euo pipefail; eval "$3"' _ "$LB" "$LIB" "$1"
+}
+# run_sourced <log> <code>: the same, output to logs/<log>.
+run_sourced() {
+  local log="$T/logs/$1"
+  inside_T "$log"
+  sourced "$2" > "$log" 2>&1 || true
+}
+sidebar_check() { SIDEBAR_FILE="$1" sourced 'sidebar_js check "$SIDEBAR_FILE"' 2>/dev/null; }
+backups() { local d n=0; for d in "$HOME"/Arc-Lifeboat-Backup-*; do if [[ -f "$d/LIFEBOAT-BACKUP-COMPLETE" ]]; then n=$((n + 1)); fi; done; echo "$n"; }
 
+echo
 echo "Scratch folder: $T"
 echo
 
@@ -90,69 +174,72 @@ check "syntax" bash -n "$LB"
 
 # --- 2. Refusals while Arc runs, and when the check fails -------------------------------------
 start_fake_arc
-lb backup > "$T/logs/2a" 2>&1;                          check "backup refuses while Arc runs" has "$T/logs/2a" "Arc is running"
-lb install "$CFG" > "$T/logs/2b" 2>&1;                  check "install refuses while Arc runs" has "$T/logs/2b" "Arc is running"
-lb restore-sidebar --yes > "$T/logs/2c" 2>&1;           check "restore refuses (no backup yet)" has "$T/logs/2c" "No complete backup"
+run_lb 2a backup;                     check "backup refuses while Arc runs" has "$T/logs/2a" "Arc is running"
+run_lb 2b install "$CFG";             check "install refuses while Arc runs" has "$T/logs/2b" "Arc is running"
+run_lb 2c restore-sidebar --yes;      check "restore refuses (no backup yet)" has "$T/logs/2c" "No complete backup"
 stop_fake_arc
-LIFEBOAT_PROCESS='[' lb backup > "$T/logs/2d" 2>&1;     check "probe error refuses" has "$T/logs/2d" "Could not check whether Arc is running"
+LIFEBOAT_PROCESS='[' run_lb 2d backup; check "probe error refuses" has "$T/logs/2d" "Could not check whether Arc is running"
 check "no backup created so far" [ "$(backups)" = 0 ]
 
 # --- 3. A complete backup ------------------------------------------------------------------------
-lb backup > "$T/logs/3" 2>&1
+run_lb 3 backup
 check "backup completes" has "$T/logs/3" "Backup complete"
-B1="$(ls -d "$HOME"/Arc-Lifeboat-Backup-* | tail -1)"
+B1="$(t_latest_backup)" || exit 3
 check "backup has its marker" test -f "$B1/LIFEBOAT-BACKUP-COMPLETE"
 check "backup folder is private (700)" [ "$(stat -f '%Lp' "$B1")" = 700 ]
 check "backup counted 3 spaces, 12 items" has "$B1/LIFEBOAT-BACKUP-COMPLETE" "items=12"
 
 # --- 4. Interrupted backup ---------------------------------------------------------------------
 sleep 1
+t_guard_env; inside_T "$T/logs/4"
 bash "$LB" backup > "$T/logs/4" 2>&1 & P=$!
 for _ in $(seq 1 400); do nothing_matches "$HOME"/.arc-lifeboat-backup.* || break; sleep 0.1; done
-sleep 0.3; kill -TERM "$P"; wait "$P"
+sleep 0.3; kill -TERM "$P" || true; wait "$P" || true
 check "interrupted backup: still exactly one backup" [ "$(backups)" = 1 ]
 check "interrupted backup: staging discarded" nothing_matches "$HOME"/.arc-lifeboat-backup.*
 
 # --- 5. Arc opened during a backup ---------------------------------------------------------------
 sleep 1
+t_guard_env; inside_T "$T/logs/5"
 bash "$LB" backup > "$T/logs/5" 2>&1 & P=$!
 for _ in $(seq 1 400); do nothing_matches "$HOME"/.arc-lifeboat-backup.* || break; sleep 0.1; done
-start_fake_arc; wait "$P"; stop_fake_arc
+start_fake_arc; wait "$P" || true; stop_fake_arc
 check "Arc opened during backup: refused" has "$T/logs/5" "Arc was opened during the backup"
 check "Arc opened during backup: still one backup" [ "$(backups)" = 1 ]
 
 # --- 6. A marked backup is checked again before use --------------------------------------------------
-APPB="$(ls -d "$B1"/Arc-*.app)"
-mv "$APPB" "$T/aside/"
-lb restore-sidebar --yes > "$T/logs/6a" 2>&1;  check "backup without its app: restore refuses" has "$T/logs/6a" "no longer checks out"
-lb install "$CFG" > "$T/logs/6b" 2>&1;         check "backup without its app: install refuses" has "$T/logs/6b" "no longer checks out"
-mv "$T/aside/$(basename "$APPB")" "$B1/"
-cp "$B1/Arc/StorableSidebar.json" "$T/aside/sidebar.keep"
-echo '{"sidebar":{"containers":5}}' > "$B1/Arc/StorableSidebar.json"
-cp "$LIFEBOAT_DATA/StorableSidebar.json" "$T/aside/current.keep"
-lb restore-sidebar --yes > "$T/logs/6c" 2>&1;  check "malformed backup sidebar: restore refuses" has "$T/logs/6c" "no longer checks out"
+APPB="$(t_app_in "$B1")" || exit 3
+g_mv "$APPB" "$T/aside/"
+run_lb 6a restore-sidebar --yes;  check "backup without its app: restore refuses" has "$T/logs/6a" "no longer checks out"
+run_lb 6b install "$CFG";         check "backup without its app: install refuses" has "$T/logs/6b" "no longer checks out"
+g_mv "$T/aside/$(basename "$APPB")" "$B1/"
+g_cp "$B1/Arc/StorableSidebar.json" "$T/aside/sidebar.keep"
+echo '{"sidebar":{"containers":5}}' | g_write "$B1/Arc/StorableSidebar.json"
+g_cp "$LIFEBOAT_DATA/StorableSidebar.json" "$T/aside/current.keep"
+run_lb 6c restore-sidebar --yes;  check "malformed backup sidebar: restore refuses" has "$T/logs/6c" "no longer checks out"
 check "malformed backup sidebar: current sidebar unchanged" same "$LIFEBOAT_DATA/StorableSidebar.json" "$T/aside/current.keep"
-cp "$T/aside/sidebar.keep" "$B1/Arc/StorableSidebar.json"
+g_cp "$T/aside/sidebar.keep" "$B1/Arc/StorableSidebar.json"
 
 # --- 7. Bundle comparison (manifests) -------------------------------------------------------------
-ditto "$GENUINE" "$T/patched/Arc.app"
-cp "$CFG" "$T/patched/Arc.app/Contents/Resources/GoogleService-Info.plist"
-mkdir -p "$T/w1" "$T/w2" "$T/w3" "$T/w4"
-check "manifest: config-only change accepted" lbsh "only_config_changed '$GENUINE' '$T/patched/Arc.app' '$T/w1'"
+g_ditto "$GENUINE" "$T/patched/Arc.app"
+g_cp "$CFG" "$T/patched/Arc.app/Contents/Resources/GoogleService-Info.plist"
+g_mkdir "$T/w1" "$T/w2" "$T/w3" "$T/w4"
+check "manifest: config-only change accepted" \
+  sourced 'only_config_changed "$GENUINE" "$T/patched/Arc.app" "$T/w1"'
 # A metadata pass that fails (exit 1) while a valid config change is present.
-check "manifest: failed metadata pass fails closed" bash -c "! ( LIFEBOAT_NO_MAIN=1 source '$LB'; set -euo pipefail
-  xargs() { if [[ \"\$*\" == *stat* ]]; then command xargs \"\$@\"; return 1; fi; command xargs \"\$@\"; }
-  only_config_changed '$GENUINE' '$T/patched/Arc.app' '$T/w2' ) 2>/dev/null"
+check "manifest: failed metadata pass fails closed" fails sourced '
+  xargs() { if [[ "$*" == *stat* ]]; then command xargs "$@"; return 1; fi; command xargs "$@"; }
+  only_config_changed "$GENUINE" "$T/patched/Arc.app" "$T/w2"' 2>/dev/null
 # Both metadata passes silently omit the same subtree.
-check "manifest: metadata pass missing a subtree fails closed" bash -c "! ( LIFEBOAT_NO_MAIN=1 source '$LB'; set -euo pipefail
-  xargs() { if [[ \"\$*\" == *stat* ]]; then tr '\\0' '\\n' | grep -v Sparkle | tr '\\n' '\\0' | command xargs \"\$@\"; return 0; fi; command xargs \"\$@\"; }
-  only_config_changed '$GENUINE' '$T/patched/Arc.app' '$T/w3' ) 2>/dev/null"
-echo x > "$T/patched/Arc.app/Contents/Resources/extra.txt"
-check "manifest: extra file rejected" bash -c "! ( LIFEBOAT_NO_MAIN=1 source '$LB'; only_config_changed '$GENUINE' '$T/patched/Arc.app' '$T/w4' ) 2>/dev/null"
-mv "$T/patched/Arc.app/Contents/Resources/extra.txt" "$T/aside/"
+check "manifest: metadata pass missing a subtree fails closed" fails sourced '
+  xargs() { if [[ "$*" == *stat* ]]; then tr "\0" "\n" | grep -v Sparkle | tr "\n" "\0" | command xargs "$@"; return 0; fi; command xargs "$@"; }
+  only_config_changed "$GENUINE" "$T/patched/Arc.app" "$T/w3"' 2>/dev/null
+echo x | g_write "$T/patched/Arc.app/Contents/Resources/extra.txt"
+check "manifest: extra file rejected" fails sourced 'only_config_changed "$GENUINE" "$T/patched/Arc.app" "$T/w4"' 2>/dev/null
+g_mv "$T/patched/Arc.app/Contents/Resources/extra.txt" "$T/aside/extra.txt"
 
 # --- 8. Install, end to end -------------------------------------------------------------------------
-lb install "$CFG" > "$T/logs/8" 2>&1
+run_lb 8 install "$CFG"
 check "install completes" has "$T/logs/8" "Installed"
 check "install: config points at the test project" [ "$(plutil -extract PROJECT_ID raw -o - "$LIFEBOAT_APP/Contents/Resources/GoogleService-Info.plist")" = lifeboat-test-project ]
 check "install: version 1.167.1" [ "$(plutil -extract CFBundleShortVersionString raw -o - "$LIFEBOAT_APP/Contents/Info.plist")" = 1.167.1 ]
@@ -160,64 +247,118 @@ check "install: updates off (test domain)" [ "$(defaults read "$LIFEBOAT_PREFS_D
 check "install: no staging left beside the app" nothing_matches "$T/Applications"/.lifeboat-staging.*
 check "install: says Sign in, not Create account" has "$T/logs/8" 'Choose "Sign in"'
 
+# put_back_by_hand: what the message tells the user to do, on the scratch copy.
+put_back_by_hand() {
+  local stg
+  stg="$(first_match "$T/Applications"/.lifeboat-staging.*)"
+  [[ -n "$stg" && -d "$stg/Arc.previous.app" ]] || t_fatal "no kept previous app to put back; stopping"
+  if [[ -e "$LIFEBOAT_APP" ]]; then g_mv "$LIFEBOAT_APP" "$T/aside/new-not-used.$RANDOM.app"; fi
+  g_mv "$stg/Arc.previous.app" "$LIFEBOAT_APP"
+  g_mv "$stg" "$T/aside/$(basename "$stg")"
+}
+PREV_MARK="$LIFEBOAT_APP/Contents/Resources/lifeboat-test-previous"
+echo "previous-marker" | g_write "$PREV_MARK"
+
 # --- 9. Install: verification fails and the move back fails ----------------------------------------------
-echo "previous-marker" > "$LIFEBOAT_APP/Contents/Resources/lifeboat-test-previous"
-( export LIFEBOAT_NO_MAIN=1; source "$LB"; set -euo pipefail
+run_sourced 9 '
   installed_ok() { return 1; }
   mv() { if [[ "$1" == *Arc.previous.app && "$2" == "$LIFEBOAT_APP" ]]; then return 1; fi; command mv "$@"; }
-  cmd_install "$CFG" ) > "$T/logs/9" 2>&1
+  cmd_install "$CFG"'
 check "verify fails + move back fails: stops" has "$T/logs/9" "did not finish"
-STG="$(ls -d "$T/Applications"/.lifeboat-staging.* 2>/dev/null | head -1)"
+STG="$(first_match "$T/Applications"/.lifeboat-staging.*)"
 check "verify fails + move back fails: staging kept" test -d "${STG:-/nonexistent}"
 check "verify fails + move back fails: previous app kept in staging" test -f "${STG:-/nonexistent}/Arc.previous.app/Contents/Resources/lifeboat-test-previous"
 check "verify fails + move back fails: tells the path" has "$T/logs/9" "previous Arc is kept at"
-# Put the previous app back by hand, as the message says.
-[[ -n "$STG" ]] && { mv "$LIFEBOAT_APP" "$T/aside/new-not-used.app" 2>/dev/null; mv "$STG/Arc.previous.app" "$LIFEBOAT_APP"; mv "$STG" "$T/aside/"; }
-check "manual put-back restores the previous app" test -f "$LIFEBOAT_APP/Contents/Resources/lifeboat-test-previous"
+put_back_by_hand
+check "manual put-back restores the previous app" test -f "$PREV_MARK"
+
+# --- 9b. Install: the run ends right after the old app is moved out --------------------------------------
+run_sourced 9b '
+  mv() { command mv "$@" || return; if [[ "$1" == "$LIFEBOAT_APP" && "$2" == *Arc.previous.app ]]; then exit 9; fi; }
+  cmd_install "$CFG"'
+STG="$(first_match "$T/Applications"/.lifeboat-staging.*)"
+check "exit after first move: staging kept" test -d "${STG:-/nonexistent}"
+check "exit after first move: previous app kept in staging" test -f "${STG:-/nonexistent}/Arc.previous.app/Contents/Resources/lifeboat-test-previous"
+check "exit after first move: tells the path" has "$T/logs/9b" "previous Arc is kept at"
+put_back_by_hand
+check "exit after first move: manual put-back restores the previous app" test -f "$PREV_MARK"
 
 # --- 10. Install: verification fails, rollback succeeds -------------------------------------------------------
-( export LIFEBOAT_NO_MAIN=1; source "$LB"; set -euo pipefail
+run_sourced 10 '
   installed_ok() { return 1; }
-  cmd_install "$CFG" ) > "$T/logs/10" 2>&1
+  cmd_install "$CFG"'
 check "verify fails + rollback: previous back in place" has "$T/logs/10" "Your previous Arc is back in place"
-check "verify fails + rollback: previous app is the installed one" test -f "$LIFEBOAT_APP/Contents/Resources/lifeboat-test-previous"
+check "verify fails + rollback: previous app is the installed one" test -f "$PREV_MARK"
 check "verify fails + rollback: staging cleaned" nothing_matches "$T/Applications"/.lifeboat-staging.*
 
 # --- 11. Restore -----------------------------------------------------------------------------------------------
-make_sidebar "$LIFEBOAT_DATA/StorableSidebar.json" 1 2     # what Arc makes for a new account
-cp "$LIFEBOAT_DATA/StorableSidebar.json" "$T/aside/empty.keep"
-lb restore-sidebar < /dev/null > "$T/logs/11a" 2>&1
+LIVE="$LIFEBOAT_DATA/StorableSidebar.json"
+make_sidebar "$LIVE" 1 2     # what Arc makes for a new account
+g_cp "$LIVE" "$T/aside/empty.keep"
+t_guard_env; inside_T "$T/logs/11a"
+bash "$LB" restore-sidebar < /dev/null > "$T/logs/11a" 2>&1 || true
 check "restore without terminal or --yes: refuses" has "$T/logs/11a" "Needs confirmation"
-check "restore without confirmation: sidebar unchanged" same "$LIFEBOAT_DATA/StorableSidebar.json" "$T/aside/empty.keep"
+check "restore without confirmation: sidebar unchanged" same "$LIVE" "$T/aside/empty.keep"
 check "restore without confirmation: no staged file left" nothing_matches "$LIFEBOAT_DATA"/.StorableSidebar.json.lifeboat-*
-( export LIFEBOAT_NO_MAIN=1; source "$LB"; set -euo pipefail
-  confirm_restore() { "$FAKE" 600 & echo $! > "$T/fake.pid"; sleep 0.3; }
-  cmd_restore_sidebar --yes ) > "$T/logs/11b" 2>&1
-kill "$(cat "$T/fake.pid")" 2>/dev/null; sleep 0.2
+
+run_sourced 11b '
+  confirm_restore() { "$FAKE" 600 & echo $! | g_write "$T/fake.pid"; sleep 0.3; }
+  cmd_restore_sidebar --yes'
+kill "$(cat "$T/fake.pid")" 2>/dev/null || true; sleep 0.2
 check "Arc opened before the final rename: refuses" has "$T/logs/11b" "Arc is running"
-check "Arc opened before the final rename: sidebar unchanged" same "$LIFEBOAT_DATA/StorableSidebar.json" "$T/aside/empty.keep"
-lb restore-sidebar --yes > "$T/logs/11c" 2>&1
+check "Arc opened before the final rename: sidebar unchanged" same "$LIVE" "$T/aside/empty.keep"
+
+# Confirmation hooks: "the user" (Arc, really) changes the live sidebar while the
+# prompt is up, and Arc is closed again by the time they confirm.
+make_sidebar "$T/aside/edited.json" 2 5
+g_write "$T/hooks/change.sh" <<EOF
+case "\$1" in "$T"/*) ;; *) exit 1 ;; esac
+cp "$T/aside/edited.json" "\$1"
+EOF
+g_write "$T/hooks/remove.sh" <<EOF
+case "\$1" in "$T"/*) ;; *) exit 1 ;; esac
+mv "\$1" "$T/aside/removed.json"
+EOF
+g_write "$T/hooks/create.sh" <<EOF
+case "\$1" in "$T"/*) ;; *) exit 1 ;; esac
+cp "$T/aside/edited.json" "\$1"
+EOF
+LIFEBOAT_TEST_CONFIRM_HOOK="$T/hooks/change.sh" run_lb 11d restore-sidebar
+check "sidebar changed during the prompt: refuses" has "$T/logs/11d" "changed while you were confirming"
+check "sidebar changed during the prompt: the new bytes are kept" same "$LIVE" "$T/aside/edited.json"
+check "sidebar changed during the prompt: no staged file left" nothing_matches "$LIFEBOAT_DATA"/.StorableSidebar.json.lifeboat-*
+LIFEBOAT_TEST_CONFIRM_HOOK="$T/hooks/remove.sh" run_lb 11e restore-sidebar
+check "sidebar removed during the prompt: refuses" has "$T/logs/11e" "changed while you were confirming"
+check "sidebar removed during the prompt: nothing put in its place" nothing_matches "$LIVE"
+LIFEBOAT_TEST_CONFIRM_HOOK="$T/hooks/create.sh" run_lb 11f restore-sidebar
+check "sidebar appeared during the prompt: refuses" has "$T/logs/11f" "appeared while you were confirming"
+check "sidebar appeared during the prompt: the new bytes are kept" same "$LIVE" "$T/aside/edited.json"
+KEEPS="$(ls "$LIFEBOAT_DATA" | grep -c '^StorableSidebar\.json\.before-lifeboat-' || true)"
+check "safety copies have unique names (one per run that had a sidebar)" [ "$KEEPS" = 4 ]
+
+g_cp "$T/aside/empty.keep" "$LIVE"
+run_lb 11c restore-sidebar --yes
 check "restore --yes: restored 3 spaces, 12 items" has "$T/logs/11c" "Restored on this Mac: 3 spaces, 12 items"
-check "restore: sync memory reset" [ "$(sidebar_check "$LIFEBOAT_DATA/StorableSidebar.json")" = "3 12 reset" ]
-KEEP="$(ls "$LIFEBOAT_DATA"/StorableSidebar.json.before-lifeboat-* | tail -1)"
-check "restore: previous sidebar kept" same "$KEEP" "$T/aside/empty.keep"
+check "restore: sync memory reset" [ "$(sidebar_check "$LIVE")" = "3 12 reset" ]
+KEEP_NAME="$(sed -n 's/.*Current sidebar kept as: //p' "$T/logs/11c" | tail -1)"
+check "restore: previous sidebar kept" same "$LIFEBOAT_DATA/${KEEP_NAME:-none}" "$T/aside/empty.keep"
 check "restore: remote step comes after the local restore" bash -c "awk '/Restored on this Mac/{r=NR} /Before you open Arc/{b=NR} END{exit !(r && b && r < b)}' '$T/logs/11c'"
 check "restore: no staged file left" nothing_matches "$LIFEBOAT_DATA"/.StorableSidebar.json.lifeboat-*
 
 # --- 12. Rules, cleanup, probe ------------------------------------------------------------------------------------
-lb rules 'abc"; allow' > "$T/logs/12a" 2>&1;      check "rules: rejects a bad UID" has "$T/logs/12a" "doesn't look like"
-lb rules AbCdEfGhIjKlMnOpQrSt1234 > "$T/logs/12b" 2>&1
+run_lb 12a rules 'abc"; allow';                    check "rules: rejects a bad UID" has "$T/logs/12a" "doesn't look like"
+run_lb 12b rules AbCdEfGhIjKlMnOpQrSt1234
 check "rules: pins the UID" has "$T/logs/12b" 'request.auth.uid == "AbCdEfGhIjKlMnOpQrSt1234"'
-lb firebase-guide > "$T/logs/12e" 2>&1
+run_lb 12e firebase-guide
 check "guide: no rule open to any signed-in account" lacks "$T/logs/12e" "if request.auth != null;"
 check "guide: sign-ups off before the account exists" bash -c "awk '/Enable create \\(sign-up\\)/{s=NR} /Add user/{a=NR} END{exit !(s && a && s < a)}' '$T/logs/12e'"
-mkdir -p "$HOME/.arc-lifeboat-backup.leftover"
-lb cleanup > "$T/logs/12c" 2>&1;                   check "cleanup lists a leftover" has "$T/logs/12c" ".arc-lifeboat-backup.leftover"
+g_mkdir "$HOME/.arc-lifeboat-backup.leftover"
+run_lb 12c cleanup;                                check "cleanup lists a leftover" has "$T/logs/12c" ".arc-lifeboat-backup.leftover"
 check "cleanup deletes nothing" test -d "$HOME/.arc-lifeboat-backup.leftover"
-LIFEBOAT_UPDATE_HOST=nothing.invalid lb lock-updates > "$T/logs/12d" 2>&1
+LIFEBOAT_UPDATE_HOST=nothing.invalid run_lb 12d lock-updates
 check "probe: unresolvable host reported as unknown" has "$T/logs/12d" "name lookup failed"
 
 # --- Done -----------------------------------------------------------------------------------------------------------
 echo
-echo "$PASS passed, $FAIL failed. Scratch folder (logs in logs/): $T"
+echo "$PASS passed, $FAIL failed. Scratch folder (logs in logs/): $T   Guard self-tests: $G"
 [[ "$FAIL" == 0 ]]

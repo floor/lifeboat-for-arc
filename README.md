@@ -106,7 +106,7 @@ At any time, `bash lifeboat status` shows what is installed, which Firebase proj
 
 ## Testing
 
-`tests/run.sh` runs the commands end to end on synthetic data in a scratch folder, with the `LIFEBOAT_*` overrides. It never touches your real Arc, its data, its settings or any Firebase project. See the top of the file.
+`tests/run.sh` runs the commands end to end on synthetic data in a scratch folder, with the `LIFEBOAT_*` overrides. It never touches your real Arc, its data, its settings or any Firebase project. It fails closed: it first tests its own guards (`bash tests/run.sh --guards-only` runs only those), then checks that every write and every `LIFEBOAT_*` setting stays inside the scratch folder, and stops at the first setup failure. See the top of the file.
 
 ## Credits
 

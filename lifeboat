@@ -422,7 +422,11 @@ manual_restore_note() {
 # Never trashes a staging folder that still holds the previous app.
 cleanup_install() {
   if [[ -n "$INSTALL_STAGING" && -d "$INSTALL_STAGING" ]]; then
-    if [[ -n "$INSTALL_PREV" && -e "$INSTALL_PREV" ]]; then
+    # Check staging itself too, not only the guard variable.
+    if [[ -e "$INSTALL_STAGING/Arc.previous.app" ]]; then
+      INSTALL_PREV="$INSTALL_STAGING/Arc.previous.app"
+      manual_restore_note
+    elif [[ -n "$INSTALL_PREV" && -e "$INSTALL_PREV" ]]; then
       manual_restore_note
     else
       to_trash "$INSTALL_STAGING" || warn "Could not move $INSTALL_STAGING to the Trash; remove it by hand."
@@ -440,8 +444,12 @@ cleanup_install() {
 swap_in_app() {
   local staged="$1" target="$2" prev="$3"
   if [[ -e "$target" ]]; then
-    mv "$target" "$prev" || return 1
+    # Set the guard first, so an exit right after the move keeps staging.
     INSTALL_PREV="$prev"
+    if ! mv "$target" "$prev"; then
+      [[ -e "$prev" ]] || INSTALL_PREV=""
+      return 1
+    fi
   fi
   mv "$staged" "$target" && return 0
   [[ -z "$INSTALL_PREV" ]] && return 2
@@ -615,6 +623,12 @@ EOF
 RESTORE_YES=0
 RESTORE_TMP=""
 confirm_restore() {
+  # Test-only: a script that runs in place of the prompt (tests/run.sh uses it
+  # to change the live sidebar while "the user" is confirming).
+  if [[ -n "${LIFEBOAT_TEST_CONFIRM_HOOK:-}" ]]; then
+    bash "$LIFEBOAT_TEST_CONFIRM_HOOK" "$ARC_DATA/StorableSidebar.json"
+    return 0
+  fi
   [[ "$RESTORE_YES" == 1 ]] && return 0
   [[ -t 0 ]] || die "Needs confirmation. Run it in Terminal, or add --yes."
   local answer
@@ -659,9 +673,11 @@ cmd_restore_sidebar() {
   # (c) Safety copy of the current sidebar, and the candidate staged in the
   #     same folder so the final step is a single rename.
   mkdir -p "$ARC_DATA"
-  local cur="$ARC_DATA/StorableSidebar.json" keep=""
-  if [[ -f "$cur" ]]; then
-    keep="$cur.before-lifeboat-$(date +%Y%m%d-%H%M%S)"
+  local cur="$ARC_DATA/StorableSidebar.json" keep="" had_cur=0
+  if [[ -e "$cur" ]]; then
+    had_cur=1
+    keep="$(mktemp "$cur.before-lifeboat-XXXXXX")" \
+      || die "Could not create a safety copy. Nothing was changed."
     cp -p "$cur" "$keep" || die "Could not keep a copy of the current sidebar. Nothing was changed."
   fi
   RESTORE_TMP="$ARC_DATA/.StorableSidebar.json.lifeboat-$$"
@@ -678,7 +694,16 @@ cmd_restore_sidebar() {
   [[ -n "$keep" ]] && ok "Current sidebar kept as: $(basename "$keep")"
   confirm_restore
 
-  # (e) Arc still closed, then one rename, then read back.
+  # (e) The live sidebar must be exactly what we kept: nothing changed,
+  #     appeared or disappeared while waiting. Then Arc still closed, then
+  #     one rename, then read back.
+  if [[ "$had_cur" == 1 ]]; then
+    [[ -e "$cur" ]] && cmp -s "$cur" "$keep" \
+      || die "Arc's sidebar changed while you were confirming. Nothing was replaced; run restore again."
+  else
+    [[ ! -e "$cur" ]] \
+      || die "A sidebar appeared while you were confirming. Nothing was replaced; run restore again."
+  fi
   require_closed
   mv "$RESTORE_TMP" "$cur" || die "Could not put the new sidebar in place. Arc's sidebar was not changed."
   RESTORE_TMP=""
