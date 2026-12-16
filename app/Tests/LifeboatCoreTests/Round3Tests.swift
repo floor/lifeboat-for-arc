@@ -111,15 +111,18 @@ extension CLITests {
     func testCancelStopsAToolThatIgnoresTerm() async throws {
         let s = try make(tool: { "#!/bin/sh\ntrap '' TERM\necho \"$*\" >> '\($0.path)/ran'\nsleep 8\n" }, stopGrace: 0.5)
         let cli = s.cli
-        let started = Date()
         let t = Task { () -> Bool in
-            do { _ = try await cli.cli(["projects:list"]); return true } catch { return false }
+            do { _ = try await cli.cli(["projects:list"], grace: 0.5); return true } catch { return false }
         }
-        try await Task.sleep(nanoseconds: 300_000_000)
+        // Cancel once the tool is running (its marker is written), not on a timer.
+        for _ in 0..<500 where s.ran.isEmpty { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(s.ran.isEmpty, "the tool started")
+        let cancelled = Date()
         t.cancel()
         let finished = await t.value
         XCTAssertFalse(finished)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 4.5)
+        // Grace 0.5 s plus at most 2 s of draining, well before the tool's own 8 s.
+        XCTAssertLessThan(Date().timeIntervalSince(cancelled), 4.5)
     }
 
     /// Repro: a logout that ignores SIGTERM outlived its deadline and was

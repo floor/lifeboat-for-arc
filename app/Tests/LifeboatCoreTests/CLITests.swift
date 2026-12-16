@@ -304,7 +304,7 @@ final class CLITests: XCTestCase {
         let check = s.requests.all.first { $0.url.contains(":listCollectionIds") }!.url
         XCTAssertTrue(check.hasSuffix("/sync/sidebar/\(CLITests.uid)/item%3Fcopy%231%252F:listCollectionIds"), check)
 
-        try await s.cli.deleteSidebarDocuments(projectID: CLITests.project, uid: CLITests.uid, documents: l.documents)
+        try await s.cli.deleteSidebarDocuments(projectID: CLITests.project, uid: CLITests.uid, documents: l.documents, lastCheck: { nil })
         let commits = s.requests.all.filter { $0.url.hasSuffix(":commit") }
         XCTAssertEqual(commits.count, 1)
         XCTAssertFalse(s.requests.all.contains { $0.method == "DELETE" })
@@ -322,7 +322,7 @@ final class CLITests: XCTestCase {
                 : (200, CLITests.json(["documents": [CLITests.doc("a")]]))
         }
         do {
-            try await s.cli.deleteSidebarDocuments(projectID: CLITests.project, uid: CLITests.uid, documents: l.documents)
+            try await s.cli.deleteSidebarDocuments(projectID: CLITests.project, uid: CLITests.uid, documents: l.documents, lastCheck: { nil })
             XCTFail("should throw")
         } catch FirebaseError.failed(let m) {
             XCTAssertTrue(m.contains("none were deleted"))
@@ -333,7 +333,7 @@ final class CLITests: XCTestCase {
         let s = try make()
         let outside = RemoteDocument(name: "projects/\(CLITests.project)/databases/(default)/documents/sync/other/x", updateTime: "t", json: Data())
         do {
-            try await s.cli.deleteSidebarDocuments(projectID: CLITests.project, uid: CLITests.uid, documents: [outside])
+            try await s.cli.deleteSidebarDocuments(projectID: CLITests.project, uid: CLITests.uid, documents: [outside], lastCheck: { nil })
             XCTFail("should refuse")
         } catch {}
         XCTAssertEqual(s.requests.all.count, 0)

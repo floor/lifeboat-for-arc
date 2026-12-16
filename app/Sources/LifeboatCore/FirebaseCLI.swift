@@ -504,7 +504,8 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         return RemoteListing(documents: docs, uncertain: nil)
     }
 
-    public func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws {
+    public func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument],
+                                       lastCheck: @escaping @Sendable () -> String?) async throws {
         guard Firebase.isValidUID(uid), FirebaseCLI.isValidProjectID(projectID) else {
             throw FirebaseError.failed("Unexpected project or account.")
         }
@@ -520,7 +521,7 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
             ["delete": $0.name, "currentDocument": ["updateTime": $0.updateTime]]
         }
         let (status, json) = try await rest("POST", documentsURL(projectID, [], suffix: ":commit"),
-                                            body: ["writes": writes], project: projectID)
+                                            body: ["writes": writes], project: projectID, lastCheck: lastCheck)
         guard status == 200 else {
             throw FirebaseError.failed(FirebaseCLI.apiError("Deleting the \(documents.count) documents (none were deleted)", status, json))
         }
@@ -622,7 +623,8 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         return t
     }
 
-    func rest(_ method: String, _ url: URL, body: [String: Any]?, project: String) async throws -> (Int, [String: Any]?) {
+    func rest(_ method: String, _ url: URL, body: [String: Any]?, project: String,
+              lastCheck: (@Sendable () -> String?)? = nil) async throws -> (Int, [String: Any]?) {
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.setValue("Bearer \(try await accessToken())", forHTTPHeaderField: "Authorization")
@@ -630,6 +632,12 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        // After every await above (the sign-in refresh among them), and with
+        // none before the send: the caller's last check.
+        if let lastCheck, let problem = lastCheck() {
+            log.write("  \(method) \(url.host ?? "") not sent: the last check failed")
+            throw FirebaseError.failed(problem)
         }
         let (status, data) = try await transport(req)
         // Only the method, the host and the status are logged.

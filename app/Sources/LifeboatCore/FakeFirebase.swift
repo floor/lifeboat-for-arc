@@ -179,10 +179,20 @@ public final class FakeFirebase: FirebaseService, @unchecked Sendable {
         return RemoteListing(documents: docs, uncertain: nil)
     }
 
-    public func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws {
+    /// Tests: runs during the delete's own wait (like a sign-in refresh),
+    /// before the last check.
+    public var duringDelete: (@Sendable () -> Void)?
+
+    public func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument],
+                                       lastCheck: @escaping @Sendable () -> String?) async throws {
         let names = documents.map(\.id).joined(separator: ",")
         record("deleteSidebarDocuments \(projectID) sync/sidebar/\(uid) n=\(documents.count) \(names)")
         try await pause()
+        duringDelete?()
+        if let problem = lastCheck() {
+            record("deleteSidebarDocuments not sent")
+            throw FirebaseError.failed(problem)
+        }
         if has("delete-conflict") { throw FirebaseError.failed("Fake conflict: a document changed (none were deleted).") }
         let gone = Set(documents.map(\.name))
         lock.withLock {

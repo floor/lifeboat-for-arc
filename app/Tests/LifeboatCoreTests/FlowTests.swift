@@ -250,13 +250,17 @@ final class FlowTests: XCTestCase {
     }
 
     /// The answer to the delete is lost but it did happen: checked by reading again.
-    func testLostAnswerIsResolvedByReadingAgain() async throws {
+    /// The answer to the delete is lost: even if the copy then reads as gone, a
+    /// delete without a clear answer never ends on "open Arc".
+    func testLostAnswerNeverEndsOnOpenArc() async throws {
         let (flow, _, _) = try makeFlow(mode: "normal,delete-lost")
         await begin(flow)
         let seen = await drive(flow, answers: FlowTests.yes)
         XCTAssertEqual(flow.screen, .finished)
-        XCTAssertNil(flow.cloudCheck)
-        XCTAssertTrue(seen.contains(.openArcAgain))
+        XCTAssertFalse(seen.contains(.openArcAgain))
+        let c = try XCTUnwrap(flow.cloudCheck)
+        XCTAssertTrue(c.contains("did not get a clear answer"))
+        XCTAssertTrue(c.contains("don't open Arc yet"))
     }
 
     func testNewDocumentAfterTheDeleteIsReported() async throws {

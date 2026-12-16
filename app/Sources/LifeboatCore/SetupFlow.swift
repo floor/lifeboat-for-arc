@@ -63,6 +63,12 @@ public final class SetupFlow: ObservableObject {
     @Published public private(set) var ready = false
     @Published public private(set) var startupNote = ""
     @Published public private(set) var reminder = ""
+    /// The reminder entries the welcome screen shows (what dismissing removes).
+    private var shownReminder: [String] = []
+    /// A startup sign-out or cleanup that did not finish, and a reminder that
+    /// could not be saved: both stay visible until the app quits.
+    @Published public private(set) var startupProblem: String?
+    @Published public private(set) var saveProblem: String?
 
     // Shown on the later screens.
     @Published public private(set) var accountEmail = ""
@@ -132,21 +138,22 @@ public final class SetupFlow: ObservableObject {
     /// a Google sign-in left by an earlier run (for example a crash) is signed
     /// out, and everything the Firebase tool keeps on this Mac is removed.
     public func startUp() async {
-        if let r = try? String(contentsOf: reminderFile, encoding: .utf8), !r.isEmpty { reminder = r }
+        shownReminder = readReminder()
+        reminder = shownReminder.joined(separator: SetupFlow.entrySeparator)
         if firebase.hasStoredSignIn {
             log.write("A Google sign-in from an earlier run was found; signing out first")
             let r = await cleanUp()
-            signOutReport = r
             startupNote = r.clean
                 ? "Lifeboat signed out of a Google sign-in left from an earlier run."
                 : "A Google sign-in was left from an earlier run. " + SetupFlow.signOutText(r)
+            if !r.clean { startupProblem = startupNote }
             ready = r.localRemoved
             persistUnresolved()
         } else {
             ready = firebase.removeLocalFiles()
             if !ready {
                 startupNote = "Lifeboat could not remove files left by Google's Firebase tool in ~/Library/Application Support/Lifeboat/firebase. Delete that folder, then open Lifeboat again."
-                signOutReport = SignOutReport(tool: .notNeeded, localRemoved: false)
+                startupProblem = startupNote
                 persistUnresolved()
             }
         }
@@ -157,24 +164,65 @@ public final class SetupFlow: ObservableObject {
     /// the next start (earlier, undismissed reminders are kept). No secrets:
     /// a project ID, paths, and what to check.
     func persistUnresolved() {
-        guard let u = unresolved else { return }
-        let existing = (try? String(contentsOf: reminderFile, encoding: .utf8)) ?? ""
-        let block = "From a Lifeboat run\(projectID.isEmpty ? "" : " (project \(projectID))"):\n\n" + u
-        if existing.contains(u) { return }
-        let text = existing.isEmpty ? block : existing + "\n\n---\n\n" + block
+        let parts = unresolvedParts
+        guard !parts.isEmpty else { return }
+        var entries = readReminder()
+        let head = "From a Lifeboat run\(projectID.isEmpty ? "" : " (project \(projectID))"):\n\n"
+        // Entries on screen do not count: dismissing them must not take a new one along.
+        let shown = Set(shownReminder)
+        let kept = entries.filter { !shown.contains($0) }
+        let new = parts.filter { p in !kept.contains { $0.contains(p) } }
+        guard !new.isEmpty else { return }
+        entries += new.map { head + $0 }
         do {
-            try FileManager.default.createDirectory(at: env.supportDir, withIntermediateDirectories: true)
-            try Data(text.utf8).write(to: reminderFile)
+            try writeReminder(entries)
         } catch {
             let note = "Lifeboat could not save this for the next time you open it (\(error.localizedDescription)). Note it down."
+            saveProblem = note
             if !notes.contains(note) { notes.append(note) }
+            if runTask == nil, !startupNote.contains(note) {
+                startupNote += (startupNote.isEmpty ? "" : "\n\n") + note
+            }
             log.write("Could not save the reminder")
         }
     }
 
+    /// Removes only the entries shown on the welcome screen; anything saved
+    /// since (a startup sign-out that failed, a later run) stays.
     public func dismissReminder() {
-        try? FileManager.default.removeItem(at: reminderFile)
-        reminder = ""
+        // One occurrence per entry shown, the earliest: entries added since come later.
+        var rest = readReminder()
+        for e in shownReminder { if let i = rest.firstIndex(of: e) { rest.remove(at: i) } }
+        do {
+            try writeReminder(rest)
+            reminder = ""
+            shownReminder = []
+        } catch {
+            log.write("Could not update the reminder")
+        }
+    }
+
+    static let entrySeparator = "\n\n---\n\n"
+
+    func readReminder() -> [String] {
+        guard let t = try? String(contentsOf: reminderFile, encoding: .utf8) else { return [] }
+        return t.components(separatedBy: SetupFlow.entrySeparator).filter {
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    /// Atomic: the file is replaced whole, or left as it was.
+    func writeReminder(_ entries: [String]) throws {
+        if entries.isEmpty {
+            var st = stat()
+            if lstat(reminderFile.path, &st) == 0 {
+                guard (st.st_mode & S_IFMT) == S_IFREG else { throw CocoaError(.fileWriteUnknown) }
+                try FileManager.default.removeItem(at: reminderFile)
+            }
+            return
+        }
+        try FileManager.default.createDirectory(at: env.supportDir, withIntermediateDirectories: true)
+        try Data(entries.joined(separator: SetupFlow.entrySeparator).utf8).write(to: reminderFile, options: .atomic)
     }
 
     /// Signs out and removes the tool's local files. One at a time: a second
@@ -211,11 +259,20 @@ public final class SetupFlow: ObservableObject {
 
     /// Something the user still has to do, for the quit dialog.
     public var unresolved: String? {
+        var parts = unresolvedParts
+        if let s = saveProblem { parts.append(s) }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
+    /// Each kept as its own reminder entry. A failed startup sign-out stays
+    /// for the whole session, whatever a later run's sign-out reports.
+    var unresolvedParts: [String] {
         var parts: [String] = []
+        if let s = startupProblem { parts.append(s) }
         if let c = cloudCheck { parts.append(c) }
         if let w = signUpWarning { parts.append(w) }
         if let r = signOutReport, !r.clean { parts.append(SetupFlow.signOutText(r)) }
-        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        return parts
     }
 
     // MARK: - Buttons
@@ -580,7 +637,13 @@ public final class SetupFlow: ObservableObject {
         detail = "Deleting \(remoteCount) documents…"
         var deleteError: Error?
         do {
-            try await firebase.deleteSidebarDocuments(projectID: projectID, uid: uid, documents: listing.documents)
+            let (path, size, digest, sys) = (exportPath, exportSize, exportDigest, system)
+            try await firebase.deleteSidebarDocuments(projectID: projectID, uid: uid, documents: listing.documents) {
+                if Task.isCancelled { return "The run was stopped, so nothing was deleted." }
+                if sys.arcRunning() != false { return "Arc was open again, so nothing was deleted." }
+                return SetupFlow.exportProblem(path: path, size: size, digest: digest)
+                    .map { "The saved copy of the documents \($0), so nothing was deleted." }
+            }
         } catch {
             deleteError = error
         }
@@ -599,14 +662,15 @@ public final class SetupFlow: ObservableObject {
         let listed = Set(listing.documents.map(\.name))
         let left = after.documents.filter { listed.contains($0.name) }.count
         let added = after.documents.filter { !listed.contains($0.name) }.count
-        if after.uncertain != nil || left > 0 || added > 0 {
+        if deleteError != nil || after.uncertain != nil || left > 0 || added > 0 {
             var what: [String] = []
-            if let e = deleteError { what.append("The delete was refused: \(SetupFlow.describe(e))") }
+            if let e = deleteError { what.append("The delete did not go through as asked: \(SetupFlow.describe(e))") }
             if after.uncertain != nil { what.append("Lifeboat could not read the copy again.") }
             if left == remoteCount { what.append("None of the \(remoteCount) documents were deleted.") } else if left > 0 {
                 what.append("\(remoteCount - left) of the \(remoteCount) documents were deleted, \(left) are still there.")
             } else if after.uncertain == nil {
-                what.append("The \(remoteCount) documents were deleted.")
+                what.append(deleteError == nil ? "The \(remoteCount) documents were deleted."
+                    : "Lifeboat did not get a clear answer to the delete; the \(remoteCount) documents now read as gone.")
             }
             if added > 0 { what.append("\(added) new documents appeared since (Arc open on another device?).") }
             setCloudCheck(what.joined(separator: " "))
@@ -675,20 +739,30 @@ public final class SetupFlow: ObservableObject {
     /// nil when the export is still the regular file, readable only by you,
     /// with exactly the bytes written; otherwise what is wrong with it.
     func exportProblem() -> String? {
-        guard !exportPath.isEmpty else { return "is missing" }
+        SetupFlow.exportProblem(path: exportPath, size: exportSize, digest: exportDigest)
+    }
+
+    nonisolated static func exportProblem(path: String, size: Int, digest: String) -> String? {
+        guard !path.isEmpty, !digest.isEmpty else { return "is missing" }
         var st = stat()
-        guard lstat(exportPath, &st) == 0 else { return errno == ENOENT ? "is missing" : "cannot be checked" }
+        guard lstat(path, &st) == 0 else { return errno == ENOENT ? "is missing" : "cannot be checked" }
         guard (st.st_mode & S_IFMT) == S_IFREG else { return "is no longer a plain file" }
         guard (st.st_mode & 0o777) == 0o600 else { return "has changed permissions" }
-        guard Int(st.st_size) == exportSize,
-              let data = FileManager.default.contents(atPath: exportPath) else { return "has changed" }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return digest == exportDigest ? nil : "has changed"
+        guard Int(st.st_size) == size,
+              let data = FileManager.default.contents(atPath: path) else { return "has changed" }
+        let d = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return d == digest ? nil : "has changed"
     }
 
     func setCloudCheck(_ what: String) {
         var t = what + " Your spaces are back on this Mac, but don't open Arc yet: it could download the copy in your database over them. In the Firebase console, open Firestore, Data, sync, sidebar, \(uid), and look first."
-        if !exportPath.isEmpty { t += " A full copy of the documents that were there is saved in \(exportPath)." }
+        if !exportPath.isEmpty {
+            if let p = exportProblem() {
+                t += " The copy Lifeboat saved in \(exportPath) \(p): do not rely on it."
+            } else {
+                t += " A full copy of the documents that were there is saved in \(exportPath)."
+            }
+        }
         if !keptSidebar.isEmpty { t += " The sidebar Arc had before the restore is kept as \(keptSidebar)." }
         cloudCheck = t
         log.write("Cloud copy needs a check")

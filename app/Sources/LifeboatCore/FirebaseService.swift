@@ -67,7 +67,11 @@ public protocol FirebaseService: AnyObject, Sendable {
     func listSidebarCopy(projectID: String, uid: String) async throws -> RemoteListing
     /// Deletes exactly these documents in one atomic commit, each only if
     /// unchanged since listed: all are deleted or none. Never recursive.
-    func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws
+    /// `lastCheck` runs as the very last step before the commit is sent
+    /// (after any sign-in refresh, with nothing awaited in between); if it
+    /// names a problem, nothing is sent and this throws.
+    func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument],
+                                lastCheck: @escaping @Sendable () -> String?) async throws
     /// True when a Google sign-in from Lifeboat may still be stored.
     var hasStoredSignIn: Bool { get }
     /// Signs out of Google, then removes everything the Firebase tool keeps
