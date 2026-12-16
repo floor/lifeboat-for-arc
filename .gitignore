@@ -1,0 +1,6 @@
+# Never commit personal Firebase configs, backups or exported passwords.
+GoogleService-Info.plist
+*.csv
+Arc-Lifeboat-Backup-*/
+*.zip
+.DS_Store

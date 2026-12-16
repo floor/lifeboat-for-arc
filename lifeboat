@@ -1,0 +1,407 @@
+#!/usr/bin/env bash
+# Lifeboat for Arc: keep Arc running on your own Firebase project.
+# Not affiliated with The Browser Company. Arc is their trademark.
+# This tool never redistributes Arc: it downloads Arc from Arc's own
+# release server and changes one file in your own copy.
+#
+# Run it with:  bash lifeboat <command>
+set -euo pipefail
+
+VERSION="0.1.0"
+
+# --- Settings (the two paths can be overridden for testing) ----------------
+ARC_APP="${LIFEBOAT_APP:-/Applications/Arc.app}"
+ARC_DATA="${LIFEBOAT_DATA:-$HOME/Library/Application Support/Arc}"
+ARC_PREFS_DOMAIN="company.thebrowser.Browser"
+ARC_BUNDLE_ID="company.thebrowser.Browser"
+ARC_TEAM_ID="S6N382Y83G"   # The Browser Company's Apple developer team
+ARC_RELEASE_URL="https://releases.arc.net/release/Arc-1.167.1-88217.zip"
+ARC_RELEASE_VERSION="1.167.1"
+ARC_UPDATE_HOST="releases.arc.net"
+SPARKLE_CACHE="$HOME/Library/Caches/$ARC_PREFS_DOMAIN/org.sparkle-project.Sparkle"
+BACKUP_PREFIX="$HOME/Arc-Lifeboat-Backup-"
+
+# --- Output helpers ---------------------------------------------------------
+if [[ -t 1 ]]; then
+  B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; N=$'\033[0m'
+else
+  B=""; R=""; G=""; Y=""; N=""
+fi
+say()  { printf '%s\n' "$*"; }
+title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; }
+ok()   { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
+warn() { printf '%s!%s %s\n' "$Y" "$N" "$*"; }
+die()  { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+
+arc_running() { pgrep -x Arc >/dev/null 2>&1; }
+refuse_if_running() {
+  if arc_running; then
+    die "Arc is running. Quit it completely (Cmd+Q) and run this command again."
+  fi
+}
+
+# Move a path to the Trash through Finder (recoverable), never delete it.
+to_trash() {
+  local p="$1"
+  [[ -e "$p" ]] || return 0
+  osascript -e "tell application \"Finder\" to delete (POSIX file \"$p\" as alias)" >/dev/null
+}
+
+plist_get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
+
+latest_backup() {
+  local d last=""
+  for d in "$BACKUP_PREFIX"*; do
+    [[ -d "$d" ]] && last="$d"
+  done
+  printf '%s' "$last"
+}
+
+# --- backup -------------------------------------------------------------------
+cmd_backup() {
+  refuse_if_running
+  local dest
+  dest="${BACKUP_PREFIX}$(date +%Y-%m-%d-%H%M%S)"
+  title "Backing up Arc to $dest"
+  mkdir -p "$dest"
+  if [[ -d "$ARC_DATA" ]]; then
+    ditto "$ARC_DATA" "$dest/Arc"
+    ok "Arc data (spaces, pinned tabs, history, saved logins)"
+  else
+    warn "No Arc data folder found at $ARC_DATA"
+  fi
+  if [[ -d "$ARC_APP" ]]; then
+    local v
+    v="$(plist_get "$ARC_APP/Contents/Info.plist" CFBundleShortVersionString)"
+    ditto "$ARC_APP" "$dest/Arc-${v:-unknown}.app"
+    ok "Arc app ${v:-}"
+  fi
+  local prefs="$HOME/Library/Preferences/$ARC_PREFS_DOMAIN.plist"
+  if [[ -f "$prefs" ]]; then
+    cp -p "$prefs" "$dest/"
+    ok "Arc settings"
+  fi
+  say ""
+  say "Next, export your passwords as an extra safety copy:"
+  say "  1. Open Arc and go to chrome://password-manager/settings"
+  say "  2. Click 'Export passwords' and save the file into:"
+  say "     $dest"
+  say "  That file holds your passwords in plain text. Keep it on this Mac only."
+  say ""
+  ok "Backup done. Keep this folder until you are sure everything works."
+}
+
+# --- firebase-guide -------------------------------------------------------------
+RULES_TEXT="rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Only signed-in users. Sign-ups are switched off once your account exists.
+    match /{document=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}"
+
+cmd_firebase_guide() {
+  local rules_file="$HOME/Arc-Lifeboat-firestore.rules"
+  printf '%s\n' "$RULES_TEXT" > "$rules_file"
+  title "Create your own Firebase project (free 'Spark' plan, about 10 minutes)"
+  cat <<EOF
+Use your personal Google account. Everything below happens at
+https://console.firebase.google.com/
+
+1. Create the project
+   - Click "Create a project" (or "Get started by setting up a Firebase project").
+   - Name it, for example, "Arc Browser". Tick "I accept the Firebase terms".
+   - Switch OFF "Enable Gemini in Firebase" and OFF Google Analytics.
+     Arc needs neither.
+
+2. Register Arc as an app
+   - On the project overview, click "Add app", then "iOS" (Apple).
+   - Bundle ID, exactly:  $ARC_BUNDLE_ID
+   - Register, then DOWNLOAD the file "GoogleService-Info.plist".
+     Click through the remaining steps; they don't matter here.
+
+3. Create the database
+   - Left menu: Databases & Storage -> Firestore -> "Create database".
+   - Standard edition, a location near you, "Start in production mode".
+   - Open the "Rules" tab, replace everything with the text below, click Publish:
+
+$RULES_TEXT
+
+     (Also saved to: $rules_file)
+     These rules let only a signed-in user read or write. Never use
+     "allow read, write: if true" - that opens your data to anyone.
+
+4. Switch on sign-in
+   - Left menu: Security -> Authentication -> "Get started".
+   - Choose "Email/Password", enable the first toggle only, Save.
+
+5. Later, right after you create your Arc account (see 'bash lifeboat install'):
+   - Authentication -> Settings -> User actions ->
+     untick "Enable create (sign-up)" and Save.
+     After that, nobody else can ever create an account on your database.
+
+Then run:  bash lifeboat install ~/Downloads/GoogleService-Info.plist
+EOF
+}
+
+# --- install ------------------------------------------------------------------
+cmd_install() {
+  local cfg="${1:-}"
+  [[ -n "$cfg" ]] || die "Usage: bash lifeboat install <path to GoogleService-Info.plist>"
+  [[ -f "$cfg" ]] || die "File not found: $cfg"
+  refuse_if_running
+
+  title "Checking your Firebase config"
+  plutil -lint "$cfg" >/dev/null || die "That file is not a valid plist."
+  local bid pid
+  bid="$(plist_get "$cfg" BUNDLE_ID)"
+  pid="$(plist_get "$cfg" PROJECT_ID)"
+  [[ "$bid" == "$ARC_BUNDLE_ID" ]] || die "BUNDLE_ID is '$bid'. In Firebase, register the iOS app with bundle ID $ARC_BUNDLE_ID and download its config again."
+  [[ -n "$pid" ]] || die "The config has no PROJECT_ID."
+  ok "Config for your project: $pid"
+
+  # Require a backup when there is anything to lose.
+  if [[ -d "$ARC_DATA" || -d "$ARC_APP" ]]; then
+    local last
+    last="$(latest_backup)"
+    if [[ -z "$last" ]]; then
+      die "No backup found. Run 'bash lifeboat backup' first (with Arc closed)."
+    fi
+    ok "Backup found: $last"
+  fi
+
+  title "Downloading Arc $ARC_RELEASE_VERSION from Arc's own release server"
+  local tmp
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/arc-lifeboat.XXXXXX")"
+  curl -fL --progress-bar -o "$tmp/arc.zip" "$ARC_RELEASE_URL" \
+    || die "Download failed. Arc's release server may be gone; see the README."
+  ditto -x -k "$tmp/arc.zip" "$tmp/unpacked"
+  local app="$tmp/unpacked/Arc.app"
+  [[ -d "$app" ]] || die "The download did not contain Arc.app."
+
+  title "Verifying it is the genuine app, before changing anything"
+  local team
+  team="$(codesign -dv --verbose=2 "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  [[ "$team" == "$ARC_TEAM_ID" ]] || die "Unexpected signer '$team'. Stopping."
+  # Every file intact, and signed by Apple-issued Developer ID of that team.
+  codesign --verify --deep \
+    -R="anchor apple generic and certificate leaf[subject.OU] = \"$ARC_TEAM_ID\"" \
+    "$app" 2>/dev/null || die "Signature check failed. Stopping."
+  spctl -a -t exec "$app" 2>/dev/null || die "macOS Gatekeeper rejected the download. Stopping."
+  [[ "$(plist_get "$app/Contents/Info.plist" CFBundleIdentifier)" == "$ARC_BUNDLE_ID" ]] \
+    || die "Unexpected bundle ID in the download. Stopping."
+  ok "Signed by The Browser Company ($ARC_TEAM_ID) and accepted by macOS"
+
+  title "Pointing Arc at your own database"
+  # Only this one resource file changes. Never edit Contents/Info.plist:
+  # macOS then refuses to launch the app.
+  cp "$cfg" "$app/Contents/Resources/GoogleService-Info.plist"
+  ok "Swapped Contents/Resources/GoogleService-Info.plist"
+
+  title "Installing"
+  if [[ -d "$ARC_APP" ]]; then
+    to_trash "$ARC_APP"
+    ok "Moved the old Arc to the Trash (your backup keeps a copy)"
+  fi
+  ditto "$app" "$ARC_APP"
+  ok "Installed $ARC_APP ($ARC_RELEASE_VERSION, project $pid)"
+
+  title "Switching off Arc's automatic updates"
+  defaults write "$ARC_PREFS_DOMAIN" SUEnableAutomaticChecks -bool NO
+  defaults write "$ARC_PREFS_DOMAIN" SUAutomaticallyUpdate -bool NO
+  defaults write "$ARC_PREFS_DOMAIN" shouldAutomaticallyUpdateArc -bool NO
+  ok "Update checks and installs off"
+  if [[ -e "$SPARKLE_CACHE" ]]; then
+    to_trash "$SPARKLE_CACHE"
+    ok "Removed an update Arc had already downloaded"
+  fi
+  to_trash "$tmp" || true
+
+  title "Now open Arc"
+  cat <<EOF
+1. Open Arc. If macOS says it "can't be opened" or "is damaged":
+   System Settings -> Privacy & Security -> scroll down -> "Open Anyway".
+2. If asked about "Arc Safe Storage": enter your Mac password, "Always Allow".
+3. On the account screen choose "Create account" (NOT "Sign in"), with your
+   email and a NEW password. This account lives only in your database.
+4. On the import screen choose "No, I want to type in all my passwords again".
+   Your saved logins are still on this Mac; this only skips a re-import.
+5. Right away, switch off sign-ups in Firebase:
+   Authentication -> Settings -> User actions -> untick "Enable create (sign-up)".
+
+If Arc starts with an empty sidebar ("Space 1"), your spaces can come back:
+   bash lifeboat restore-sidebar
+A "Sync Error ... sign out" message may appear. Don't click it; it is harmless.
+NEVER accept an Arc update: it would replace this copy. See 'bash lifeboat lock-updates'.
+EOF
+}
+
+# --- restore-sidebar ----------------------------------------------------------
+# Resets firebaseSyncState so Arc treats the restored sidebar as new local
+# data and uploads it, instead of comparing it with the old server's memory
+# and deleting it. Uses JavaScript for Automation (built into macOS).
+reset_sidebar_js='
+ObjC.import("Foundation");
+function run(argv) {
+  var src = argv[0], dst = argv[1];
+  var s = $.NSString.stringWithContentsOfFileEncodingError(src, $.NSUTF8StringEncoding, null);
+  if (s.isNil()) { throw new Error("Cannot read " + src); }
+  var d = JSON.parse(ObjC.unwrap(s));
+  if (!d.sidebar || !d.sidebar.containers) { throw new Error("Not an Arc sidebar file: " + src); }
+  var old = d.firebaseSyncState || {};
+  var sd = old.syncData || {};
+  var fresh = {
+    syncData: { spaceModels: [], items: [] },
+    lastSyncedTimestamp: 0,
+    publishInProgress: false,
+    syncHealthStatus: { healthy: {} },
+    unacknowledgedItemDeletions: [],
+    currentPublishTransactionRetryCount: 0
+  };
+  if (sd.orderedSpaceIDs !== undefined) { fresh.syncData.orderedSpaceIDs = sd.orderedSpaceIDs; }
+  d.firebaseSyncState = fresh;
+  var ok = $(JSON.stringify(d)).writeToFileAtomicallyEncodingError(dst, true, $.NSUTF8StringEncoding, null);
+  if (!ok) { throw new Error("Cannot write " + dst); }
+  var spaces = 0, items = 0;
+  d.sidebar.containers.forEach(function (c) {
+    if (c && typeof c === "object") {
+      (c.spaces || []).forEach(function (x) { if (x && typeof x === "object") { spaces++; } });
+      (c.items || []).forEach(function (x) { if (x && typeof x === "object") { items++; } });
+    }
+  });
+  return spaces + " spaces, " + items + " items";
+}'
+
+reset_sidebar() { osascript -l JavaScript -e "$reset_sidebar_js" "$1" "$2"; }
+
+cmd_restore_sidebar() {
+  local bdir="${1:-}"
+  [[ -n "$bdir" ]] || bdir="$(latest_backup)"
+  [[ -n "$bdir" ]] || die "No backup found. Usage: bash lifeboat restore-sidebar <backup folder>"
+  local src="$bdir/Arc/StorableSidebar.json"
+  [[ -f "$src" ]] || die "No sidebar in the backup: $src"
+  refuse_if_running
+
+  title "Before restoring: clear the sidebar copy in your database"
+  cat <<EOF
+Arc has probably already uploaded its new, empty sidebar. If it stays there,
+Arc will download "empty" over your restore. So first:
+  Firebase console -> Firestore -> Data -> the "sync" collection ->
+  the three-dot menu -> "Delete collection".
+EOF
+  if [[ -t 0 ]]; then
+    read -r -p "Done (or there is no 'sync' collection)? Type yes to continue: " answer
+    [[ "$answer" == "yes" ]] || die "Stopped. Nothing was changed."
+  fi
+
+  title "Restoring your sidebar from $bdir"
+  mkdir -p "$ARC_DATA"
+  local cur="$ARC_DATA/StorableSidebar.json"
+  if [[ -f "$cur" ]]; then
+    local keep
+    keep="$cur.before-lifeboat-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$cur" "$keep"
+    ok "Kept the current sidebar as $(basename "$keep")"
+  fi
+  local counts
+  counts="$(reset_sidebar "$src" "$cur")" || die "Restore failed; your current sidebar is unchanged."
+  ok "Restored: $counts"
+  say ""
+  say "Open Arc. Your spaces should be back, and Arc uploads them to your own database."
+}
+
+# --- lock-updates -------------------------------------------------------------
+update_host_reachable() {
+  local code
+  code="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "https://$ARC_UPDATE_HOST/updates.xml" 2>/dev/null || true)"
+  [[ -n "$code" && "$code" != "000" ]]
+}
+
+cmd_lock_updates() {
+  title "Second lock: block Arc's update server with your firewall"
+  cat <<EOF
+Arc's update settings are already off ('bash lifeboat install' did that).
+A firewall rule makes sure no update can ever arrive:
+
+  Little Snitch:  Rules -> + ->  Action: Deny, Process: Any Process,
+                  Direction: Outgoing, Server: Domain "$ARC_UPDATE_HOST" -> Create
+  LuLu:           Rules -> + ->  Process: any, Remote address: $ARC_UPDATE_HOST,
+                  Action: Block
+
+Nothing else you use needs that address.
+EOF
+  title "Testing"
+  if update_host_reachable; then
+    warn "$ARC_UPDATE_HOST is reachable: updates are NOT blocked by a firewall yet."
+  else
+    ok "$ARC_UPDATE_HOST is unreachable: updates are blocked."
+  fi
+}
+
+# --- status -------------------------------------------------------------------
+cmd_status() {
+  title "Lifeboat for Arc $VERSION - status"
+  if [[ -d "$ARC_APP" ]]; then
+    say "Arc version:      $(plist_get "$ARC_APP/Contents/Info.plist" CFBundleShortVersionString)"
+    say "Firebase project: $(plist_get "$ARC_APP/Contents/Resources/GoogleService-Info.plist" PROJECT_ID)"
+  else
+    say "Arc:              not installed at $ARC_APP"
+  fi
+  if arc_running; then say "Arc running:      yes"; else say "Arc running:      no"; fi
+  local k v
+  for k in SUEnableAutomaticChecks SUAutomaticallyUpdate shouldAutomaticallyUpdateArc; do
+    v="$(defaults read "$ARC_PREFS_DOMAIN" "$k" 2>/dev/null || echo "not set")"
+    case "$v" in 0) v="off" ;; 1) v="ON" ;; esac
+    printf 'Update %-30s %s\n' "$k:" "$v"
+  done
+  if update_host_reachable; then
+    say "Update server:    reachable (no firewall block)"
+  else
+    say "Update server:    blocked"
+  fi
+  local last
+  last="$(latest_backup)"
+  say "Latest backup:    ${last:-none}"
+}
+
+# --- help ---------------------------------------------------------------------
+cmd_help() {
+  cat <<EOF
+Lifeboat for Arc $VERSION
+Keep Arc running on your own Firebase project after its servers shut down.
+Not affiliated with The Browser Company. Arc no longer gets security updates:
+use this as a bridge while you choose your next browser.
+
+Usage: bash lifeboat <command>
+
+  backup                   Copy Arc's app, data and settings (quit Arc first)
+  firebase-guide           Steps to create your own free Firebase project
+  install <plist>          Download genuine Arc $ARC_RELEASE_VERSION, point it at your project,
+                           switch off its updates
+  restore-sidebar [dir]    Bring back your spaces and pinned tabs from a backup
+  lock-updates             Firewall rule for Arc's update server, and a test
+  status                   What is installed and how it is set up
+
+Order: backup -> firebase-guide -> install -> (restore-sidebar) -> lock-updates
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    backup)           cmd_backup "$@" ;;
+    firebase-guide)   cmd_firebase_guide "$@" ;;
+    install)          cmd_install "$@" ;;
+    restore-sidebar)  cmd_restore_sidebar "$@" ;;
+    lock-updates)     cmd_lock_updates "$@" ;;
+    status)           cmd_status "$@" ;;
+    help|-h|--help)   cmd_help ;;
+    --version)        say "$VERSION" ;;
+    *)                cmd_help; die "Unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
