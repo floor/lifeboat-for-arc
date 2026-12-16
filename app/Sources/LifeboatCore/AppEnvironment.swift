@@ -90,8 +90,17 @@ public struct AppEnvironment: Sendable {
             throw Problem.unsafe("LIFEBOAT_PROCESS must be the fake process")
         }
         if let r = env["LIFEBOAT_AUTOPILOT_RESULT"] { try g.check(r, "LIFEBOAT_AUTOPILOT_RESULT") }
+        // No downloads in test runs: the Arc release must be a local file.
+        guard let zip = env["LIFEBOAT_RELEASE_ZIP"], zip.hasPrefix("/"),
+              FileManager.default.fileExists(atPath: zip) else {
+            throw Problem.unsafe("LIFEBOAT_RELEASE_ZIP must name a local copy of the Arc release")
+        }
         var scriptURL = bundledScript
-        if let s = env["LIFEBOAT_SCRIPT"] { scriptURL = URL(fileURLWithPath: s) }
+        if let s = env["LIFEBOAT_SCRIPT"] {
+            // A replacement script (unit tests) must sit inside the scratch folder.
+            try g.check(s, "LIFEBOAT_SCRIPT")
+            scriptURL = URL(fileURLWithPath: s)
+        }
         guard let script = scriptURL else { throw Problem.unsafe("no lifeboat script") }
 
         let home = URL(fileURLWithPath: env["HOME"]!, isDirectory: true)

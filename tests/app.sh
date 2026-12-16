@@ -10,8 +10,11 @@
 #   bash app/build.sh
 #   LIFEBOAT_RELEASE_ZIP=~/Downloads/Arc-1.167.1-88217.zip bash tests/app.sh
 #
+# LIFEBOAT_RELEASE_ZIP is required: a local copy of the Arc release (nothing is
+# downloaded). Every other LIFEBOAT_* setting from the calling shell is dropped.
 # It runs the guard self-tests first and stops if any fails. Several minutes
-# (two installs). Nothing is deleted; the scratch folder is printed at the end.
+# (three installs). Nothing is deleted; the scratch folder is printed at the end.
+# Every check looks inside the scratch folder only.
 set -euo pipefail
 trap 'echo "STOPPED: line $LINENO failed (exit $?)." >&2' ERR
 
@@ -20,9 +23,11 @@ LB="$HERE/../lifeboat"
 LIB="$HERE/lib.sh"
 APPBIN="$HERE/../app/build/Lifeboat.app/Contents/MacOS/Lifeboat"
 [[ -f "$LB" && -f "$LIB" && -x "$APPBIN" ]] || { echo "STOPPED: build the app first (bash app/build.sh)." >&2; exit 3; }
-REAL_HOME="$HOME"
-REAL_PREFS="$HOME/Library/Preferences/io.floor.lifeboat-for-arc.plist"
-PREFS_BEFORE=0; if [[ -e "$REAL_PREFS" ]]; then PREFS_BEFORE=1; fi
+ZIP="${LIFEBOAT_RELEASE_ZIP:-}"
+[[ "$ZIP" == /* && -f "$ZIP" ]] || { echo "STOPPED: set LIFEBOAT_RELEASE_ZIP to a local copy of the Arc release zip." >&2; exit 3; }
+for v in $(compgen -e); do
+  if [[ "$v" == LIFEBOAT_* ]]; then unset "$v"; fi
+done
 source "$LIB"
 unset T
 
@@ -41,13 +46,6 @@ value() { sed -n "s/^$2=//p" "$1" | head -1; }
 
 t_setup_scratch
 export LIFEBOAT_SCRATCH_ROOT="$T" LIFEBOAT_FAKE_FIREBASE=1
-ZIP="${LIFEBOAT_RELEASE_ZIP:-}"
-if [[ -z "$ZIP" ]]; then
-  ZIP="$T/fixture/Arc-1.167.1-88217.zip"
-  inside_T "$ZIP"
-  curl -fL --progress-bar -o "$ZIP" https://releases.arc.net/release/Arc-1.167.1-88217.zip
-fi
-[[ -f "$ZIP" ]] || t_fatal "no release zip"
 export LIFEBOAT_RELEASE_ZIP="$ZIP"
 g_unzip "$ZIP" "$T/fixture/unpacked"
 [[ -d "$T/fixture/unpacked/Arc.app" ]] || t_fatal "no Arc.app in the zip"
@@ -99,8 +97,8 @@ check "run 1: installed Arc points at the new project" [ "$(project_of)" = "$P1"
 check "run 1: a complete backup was made" bash -c 'ls -d "$1"/Arc-Lifeboat-Backup-*/LIFEBOAT-BACKUP-COMPLETE >/dev/null 2>&1' _ "$HOME"
 check "run 1: updates off (test domain)" [ "$(defaults read "$LIFEBOAT_PREFS_DOMAIN" SUEnableAutomaticChecks)" = 0 ]
 check "run 1: rules pinned to the account" has "$T/logs/1.firebase" "pinned=true"
-check "run 1: sidebar copy left alone" lacks "$T/logs/1.firebase" "clearSidebarCopy"
-check "run 1: signed out last" [ "$(tail -1 "$T/logs/1.firebase")" = "signOut wasSignedIn=true" ]
+check "run 1: sidebar copy left alone" lacks "$T/logs/1.firebase" "listSidebarCopy"
+check "run 1: signed out last" [ "$(tail -1 "$T/logs/1.firebase")" = "signOut stored=true" ]
 check "run 1: terms page and providers page opened (scratch: logged only)" \
   bash -c 'grep -hq "would open https://console.firebase.google.com/$" "$1"/*.log && grep -hq "/authentication/providers" "$1"/*.log' _ "$APP_LOGS"
 check "run 1: the password is not in the app log" bash -c '! grep -rq "test-password-123" "$1"' _ "$APP_LOGS"
@@ -117,22 +115,24 @@ check "run 2: Arc already changed, earlier backup used" has "$R" "backup=skipped
 check "run 2: installed Arc points at the second project" bash -c '[ -n "$1" ] && [ "$1" != "$2" ] && [ "$3" = "$1" ]' _ "$P2" "$P1" "$(project_of)"
 check "run 2: spaces back, sync memory reset" [ "$(sidebar_check "$LIFEBOAT_DATA/StorableSidebar.json")" = "3 12 reset" ]
 check "run 2: the empty sidebar was kept aside" bash -c 'for f in "$1"/StorableSidebar.json.before-lifeboat-*; do cmp -s "$f" "$2" && exit 0; done; exit 1' _ "$LIFEBOAT_DATA" "$T/aside/empty.json"
-check "run 2: only sync/sidebar/<UID> cleared, after the restore" \
-  bash -c 'grep -qx "clearSidebarCopy $2 sync/sidebar/FakeUid0123456789abcdefXYZ" "$1"' _ "$T/logs/2.firebase" "$P2"
-check "run 2: signed out last" [ "$(tail -1 "$T/logs/2.firebase")" = "signOut wasSignedIn=true" ]
+check "run 2: the backup shown is the one restored" \
+  bash -c 'grep -hq "\$ lifeboat restore-sidebar --yes $2/Arc-Lifeboat-Backup-" "$1"/*.log' _ "$APP_LOGS" "$HOME"
+check "run 2: listed first, then deleted only the listed documents" \
+  bash -c 'grep -A1 -x "listSidebarCopy $2 sync/sidebar/FakeUid0123456789abcdefXYZ" "$1" | grep -qx "deleteSidebarDocuments $2 sync/sidebar/FakeUid0123456789abcdefXYZ n=2 fakeA,fakeB"' _ "$T/logs/2.firebase" "$P2"
+check "run 2: signed out last" [ "$(tail -1 "$T/logs/2.firebase")" = "signOut stored=true" ]
 
 # --- 3. Cancel at the sign-in step --------------------------------------------------------------
 BEFORE="$(project_of)"
 run_app 3 cancel-at-sign-in
 check "run 3: cancelled" [ "$(value "$T/logs/3.result" screen)" = cancelled ]
 check "run 3: Arc unchanged" [ "$(project_of)" = "$BEFORE" ]
-check "run 3: no project created, sign-out still called" bash -c '! grep -q createProject "$1" && [ "$(tail -1 "$1")" = "signOut wasSignedIn=false" ]' _ "$T/logs/3.firebase"
+check "run 3: no project created, sign-out still called" bash -c '! grep -q createProject "$1" && [ "$(tail -1 "$1")" = "signOut stored=false" ]' _ "$T/logs/3.firebase"
 
 # --- 4. Failure in the middle ------------------------------------------------------------------
 run_app 4 full fail-database
 check "run 4: failed with the reason" bash -c 'grep -qx "screen=failed" "$1" && grep -qx "message=Fake database failure." "$1"' _ "$T/logs/4.result"
 check "run 4: Arc unchanged" [ "$(project_of)" = "$BEFORE" ]
-check "run 4: signed out" [ "$(tail -1 "$T/logs/4.firebase")" = "signOut wasSignedIn=true" ]
+check "run 4: signed out" [ "$(tail -1 "$T/logs/4.firebase")" = "signOut stored=true" ]
 
 # --- 5. The app refuses test settings that point outside the scratch folder ---------------------
 OUTSIDE="$(dirname "$T")/lifeboat-app-outside-$$"     # never created
@@ -144,10 +144,33 @@ check "run 5: refused to start (exit 3)" [ "$rc" = 3 ]
 check "run 5: says why" has "$T/logs/5.out" "outside the scratch folder"
 check "run 5: did nothing" bash -c '[ ! -e "$1" ] && [ ! -e "$2" ] && [ ! -e "$3" ]' _ "$T/logs/5.firebase" "$T/logs/5.result" "$OUTSIDE"
 
-# --- Nothing outside the scratch folder ---------------------------------------------------------
-check "no app preferences file left in the real Preferences folder" bash -c '[ "$1" = 1 ] || [ ! -e "$2" ]' _ "$PREFS_BEFORE" "$REAL_PREFS"
-check "no real Lifeboat log or support folder was created" \
-  bash -c '[ ! -e "$1/Library/Logs/Lifeboat" ] && [ ! -e "$1/Library/Application Support/Lifeboat" ]' _ "$REAL_HOME"
+
+# --- 6, 7. Quit (Cmd-Q) and close the window while signing in ----------------------------------
+for run in 6:quit 7:close; do
+  n="${run%%:*}"; how="${run#*:}"
+  BEFORE="$(project_of)"
+  run_app "$n" "$how-during-sign-in" normal,slow-signin
+  R="$T/logs/$n.result"
+  check "run $n ($how while signing in): stopped as cancelled" [ "$(value "$R" screen)" = cancelled ]
+  check "run $n: the app ended by itself (exit 0)" [ "$(cat "$T/logs/$n.exit")" = 0 ]
+  check "run $n: signed out before quitting" [ "$(tail -1 "$T/logs/$n.firebase")" = "signOut stored=true" ]
+  check "run $n: the sign-out report is clean" has "$R" "^signout=signedOut removed=true"
+  check "run $n: nothing created, Arc unchanged" bash -c '! grep -q createProject "$1" && [ "$2" = "$3" ]' _ "$T/logs/$n.firebase" "$BEFORE" "$(project_of)"
+done
+
+# --- 8. A sign-in left by an earlier run is signed out at start ---------------------------------
+run_app 8 cancel-at-sign-in stale
+check "run 8: signed out first, before anything else" [ "$(head -1 "$T/logs/8.firebase")" = "signOut stored=true" ]
+check "run 8: then cancelled as asked" [ "$(value "$T/logs/8.result" screen)" = cancelled ]
+
+# --- 9. The copy in the database cannot be accounted for: nothing is deleted --------------------
+make_sidebar "$LIFEBOAT_DATA/StorableSidebar.json" 1 2
+run_app 9 full normal,remote-uncertain
+R="$T/logs/9.result"
+check "run 9: finished" [ "$(value "$R" screen)" = finished ]
+check "run 9: spaces back on this Mac" [ "$(sidebar_check "$LIFEBOAT_DATA/StorableSidebar.json")" = "3 12 reset" ]
+check "run 9: listed, deleted nothing" bash -c 'grep -q "^listSidebarCopy" "$1" && ! grep -q "^deleteSidebarDocuments" "$1"' _ "$T/logs/9.firebase"
+check "run 9: the manual steps were shown" bash -c 'grep -hq "Screen: remoteManual" "$1"/*.log' _ "$APP_LOGS"
 
 echo
 echo "$PASS passed, $FAIL failed. Scratch folder: $T"

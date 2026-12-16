@@ -6,7 +6,7 @@ Keep the Arc browser running on **your own** free Firebase project after The Bro
 
 ## Download the app
 
-**Lifeboat**, for Arc users, is a Mac app that does every step below for you: it backs up Arc, creates your own Firebase project with your Google account, makes one Arc account that only you can use, installs Arc connected to it, and brings your spaces back if Arc starts empty. It signs out of Google when it is done.
+**Lifeboat**, for Arc users, is a Mac app that does every step below for you: it backs up Arc, creates your own Firebase project with your Google account, makes one Arc account that only you can use, installs Arc connected to it, and brings your spaces back if Arc starts empty. It signs out of Google when it is done, also if you quit it early, and tells you if anything about the sign-out did not work.
 
 - Download: [Lifeboat on GitHub Releases](https://github.com/floor/lifeboat-for-arc/releases) (macOS 14 or later; coming soon, signed and notarized by Apple).
 - Lifeboat asks you to type an email and a new password for your Arc account, and to pick where your database lives (Europe or the United States).
@@ -122,7 +122,7 @@ At any time, `bash lifeboat status` shows what is installed, which Firebase proj
 
 `tests/run.sh` runs the commands end to end on synthetic data in a scratch folder, with the `LIFEBOAT_*` overrides. It never touches your real Arc, its data, its settings or any Firebase project. It fails closed: it first tests its own guards (`bash tests/run.sh --guards-only` runs only those), then checks that every write and every `LIFEBOAT_*` setting stays inside the scratch folder, and stops at the first setup failure. See the top of the file.
 
-`tests/app.sh` runs the built app end to end the same way: scratch folders only, the same guards (and the app checks them again before it starts), and a stand-in for Google and Firebase that only records what would be done. `swift test` in `app/` runs the app's own unit and flow tests.
+`tests/app.sh` runs the built app end to end the same way: scratch folders only, the same guards (and the app checks them again before it starts), and a stand-in for Google and Firebase that only records what would be done. It needs `LIFEBOAT_RELEASE_ZIP`, a local copy of the Arc release; it downloads nothing. `swift test` in `app/` runs the app's own unit and flow tests.
 
 ## Credits
 

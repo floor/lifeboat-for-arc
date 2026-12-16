@@ -52,15 +52,72 @@ public protocol FirebaseService: AnyObject, Sendable {
     func downloadConfig(projectID: String, appID: String, to file: URL) async throws
     func enableFirestore(projectID: String) async throws
     func createDatabase(projectID: String, location: DatabaseLocation) async throws
-    func emailSignInEnabled(projectID: String) async throws -> Bool
+    /// Whether Email/Password sign-in is on. A failed request is reported as
+    /// such, never as "off".
+    func emailSignIn(projectID: String) async -> EmailSignInState
     /// Returns the new account's UID.
     func createAccount(projectID: String, email: String, password: String) async throws -> String
     func disableSignUp(projectID: String) async throws
     func deployRules(projectID: String, rules: String) async throws
-    /// Deletes only sync/sidebar/<uid> and everything under it.
-    func clearSidebarCopy(projectID: String, uid: String) async throws
-    /// Signs out of Google and forgets the tokens. Never throws.
-    func signOut() async
+    /// Lists the documents directly in sync/sidebar/<uid>. Anything Lifeboat
+    /// cannot account for (nested data, documents without a time, too many)
+    /// makes the listing "uncertain", and then nothing is deleted.
+    func listSidebarCopy(projectID: String, uid: String) async throws -> RemoteListing
+    /// Deletes exactly these documents (each only if unchanged since listed).
+    /// Never recursive.
+    func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws
+    /// True when a Google sign-in from Lifeboat may still be stored.
+    var hasStoredSignIn: Bool { get }
+    /// Signs out of Google and forgets the stored sign-in. Says what worked.
+    func signOut() async -> SignOutReport
+    /// Last resort while the app is being closed: forget the stored sign-in
+    /// on this Mac right away (no network).
+    func forgetStoredSignInNow()
+}
+
+public enum EmailSignInState: Equatable, Sendable {
+    case on, off
+    case error(String)
+}
+
+public struct RemoteDocument: Equatable, Sendable {
+    public let name: String        // full resource name
+    public let updateTime: String
+    public init(name: String, updateTime: String) {
+        self.name = name
+        self.updateTime = updateTime
+    }
+}
+
+public struct RemoteListing: Equatable, Sendable {
+    public let documents: [RemoteDocument]
+    /// Why Lifeboat cannot clear this safely, if it cannot.
+    public let uncertain: String?
+    public init(documents: [RemoteDocument], uncertain: String?) {
+        self.documents = documents
+        self.uncertain = uncertain
+    }
+}
+
+public struct SignOutReport: Equatable, Sendable {
+    public enum Tool: Equatable, Sendable {
+        /// No stored sign-in: nothing to do.
+        case notNeeded
+        /// The Firebase tool signed out (and revoked its access).
+        case signedOut
+        /// The tool is missing or not verified, so it was not run.
+        case skippedUnverified
+        case failed(String)
+    }
+    public let tool: Tool
+    /// The stored sign-in is gone from this Mac.
+    public let localRemoved: Bool
+    public init(tool: Tool, localRemoved: Bool) {
+        self.tool = tool
+        self.localRemoved = localRemoved
+    }
+    public var clean: Bool { localRemoved && (tool == .signedOut || tool == .notNeeded) }
+    public static let revokeURL = URL(string: "https://myaccount.google.com/permissions")!
 }
 
 public enum Firebase {

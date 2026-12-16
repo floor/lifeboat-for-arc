@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// The whole Lifeboat run, as one sequence. The window shows `screen`; the
@@ -17,6 +18,8 @@ public final class SetupFlow: ObservableObject {
         case appManagement
         case openArc
         case confirmRestore
+        case confirmRemoteClear
+        case remoteManual
         case openArcAgain
         case finished
         case failed(String)
@@ -44,6 +47,9 @@ public final class SetupFlow: ObservableObject {
 
     public enum StepState: Equatable { case pending, running, done, skipped, failed }
 
+    /// What quitting means right now.
+    public enum QuitPolicy { case idle, running, critical }
+
     @Published public private(set) var screen: Screen = .welcome
     @Published public private(set) var steps: [Step: StepState] = [:]
     @Published public private(set) var detail = ""
@@ -51,32 +57,40 @@ public final class SetupFlow: ObservableObject {
     @Published public private(set) var cancelAllowed = true
     @Published public private(set) var signInURL: URL?
     @Published public private(set) var waitNote = ""
+    @Published public private(set) var startupNote = ""
 
-    // Shown on the last screens.
+    // Shown on the later screens.
     @Published public private(set) var accountEmail = ""
     @Published public private(set) var projectID = ""
+    @Published public private(set) var uid = ""
     @Published public private(set) var backupPath = ""
     @Published public private(set) var backupCounts = ""
+    @Published public private(set) var pinnedBackup = ""
     @Published public private(set) var replacing = true
+    @Published public private(set) var remoteCount = 0
+    @Published public private(set) var remoteNote = ""
+    @Published public private(set) var notes: [String] = []
+    @Published public private(set) var signOutReport: SignOutReport?
     public let arcAppPath: String
 
     public let env: AppEnvironment
     public let log: Log
     let script: ScriptRunner
-    let firebase: FirebaseService
+    public let firebase: FirebaseService
     let system: SystemActions
 
     private var runTask: Task<Void, Never>?
     private var pending: CheckedContinuation<Choice, Never>?
     private var cancelRequested = false
-    private var signedIn = false
-    private var uid = ""
+    private var ended = false
     private var status: [String: String] = [:]
     private var configFile: URL { env.supportDir.appendingPathComponent("GoogleService-Info.plist") }
     /// Polling is fast in scratch use.
     private var pollScale: Double { env.scratch ? 0.02 : 1 }
 
     public var onFinish: ((Screen) -> Void)?
+    /// Autopilot only: asks the app to quit ("quit") or close the window ("close").
+    public var autopilotQuit: ((String) -> Void)?
 
     public init(env: AppEnvironment, log: Log, script: ScriptRunner, firebase: FirebaseService, system: SystemActions) {
         self.env = env
@@ -89,6 +103,34 @@ public final class SetupFlow: ObservableObject {
     }
 
     enum Stop: Error { case cancelled, failed(String) }
+
+    // MARK: - Startup and quitting
+
+    /// A Google sign-in left by an earlier run (for example a crash) is signed
+    /// out before anything else.
+    public func recoverEarlierSignIn() async {
+        guard firebase.hasStoredSignIn else { return }
+        log.write("A Google sign-in from an earlier run was found; signing out first")
+        let r = await firebase.signOut()
+        signOutReport = r
+        startupNote = r.clean
+            ? "Lifeboat signed out of a Google sign-in left from an earlier run."
+            : "A Google sign-in was left from an earlier run. " + SetupFlow.signOutText(r)
+    }
+
+    public var quitPolicy: QuitPolicy {
+        if ended || runTask == nil { return .idle }
+        return cancelAllowed ? .running : .critical
+    }
+
+    /// Stops the run the way Cancel does (the script cleans up its own staging;
+    /// the flow signs out), and returns when that is done.
+    public func stopForQuit() async {
+        log.write("Quit requested")
+        guard runTask != nil, !ended else { return }
+        cancel()
+        await runTask?.value
+    }
 
     // MARK: - Buttons
 
@@ -106,8 +148,8 @@ public final class SetupFlow: ObservableObject {
     }
 
     public func cancel() {
-        guard cancelAllowed else { return }
-        log.write("Cancel pressed")
+        guard cancelAllowed, !ended else { return }
+        log.write("Cancel")
         cancelRequested = true
         choose(.cancel)
         runTask?.cancel()
@@ -121,9 +163,11 @@ public final class SetupFlow: ObservableObject {
         case .waitingEmailSignIn: system.openURL(Firebase.providersURL(projectID: projectID))
         case .signInIntro, .working: if let u = signInURL { system.openURL(u) }
         case .appManagement: system.openAppManagementSettings()
+        case .remoteManual: system.openURL(URL(string: "https://console.firebase.google.com/project/\(projectID)/firestore")!)
         default: break
         }
     }
+    public func openRevokePage() { system.openURL(SignOutReport.revokeURL) }
 
     // MARK: - The run
 
@@ -135,12 +179,10 @@ public final class SetupFlow: ObservableObject {
             if await ask(.signInIntro) != .go { throw Stop.cancelled }
             try await step(.signIn) {
                 detail = "Sign in to Google in the browser window that opened."
-                let email = try await firebase.signIn { url in
+                _ = try await firebase.signIn { url in
                     Task { @MainActor in self.signInURL = url }
                 }
-                signedIn = true
                 log.write("Signed in to Google")
-                _ = email
             }
             try await step(.project) { try await createProject() }
             try await step(.database) {
@@ -150,35 +192,33 @@ public final class SetupFlow: ObservableObject {
                 try await firebase.createDatabase(projectID: projectID, location: location)
             }
             try await step(.account) {
-                if try await !firebase.emailSignInEnabled(projectID: projectID) {
-                    try await waitForEmailSignIn()
-                }
+                try await waitForEmailSignIn()
+                // Sign-ups go off before the account exists, so there is no
+                // moment in which anyone could create another one.
+                detail = "Turning off sign-ups…"
+                try await firebase.disableSignUp(projectID: projectID)
                 detail = "Creating your account…"
                 uid = try await firebase.createAccount(projectID: projectID, email: accountEmail, password: password)
                 password = ""
-                log.write("Account created (UID \(uid))")
-                detail = "Turning off sign-ups…"
-                try await firebase.disableSignUp(projectID: projectID)
+                log.write("Account created")
                 detail = "Locking the database to your account…"
                 try await firebase.deployRules(projectID: projectID, rules: Firebase.rules(uid: uid))
             }
             try await backUp()
             try await install()
             try await afterInstall()
-            await signOutIfNeeded()
+            await signOut()
             end(.finished)
         } catch {
             password = ""
-            await signOutIfNeeded()
+            markRunningStep(.failed)
+            await signOut()
             switch error {
             case Stop.cancelled, FirebaseError.cancelled, is CancellationError:
-                markRunningStep(.failed)
                 end(.cancelled)
             case Stop.failed(let m), FirebaseError.failed(let m):
-                markRunningStep(.failed)
                 end(.failed(m))
             default:
-                markRunningStep(.failed)
                 end(.failed(String(describing: error)))
             }
         }
@@ -274,12 +314,23 @@ public final class SetupFlow: ObservableObject {
         }
     }
 
-    /// Google lets the Email/Password provider be switched on only in the console.
+    /// Google lets the Email/Password provider be switched on only in the
+    /// console. "Off" means wait; a failed request three times in a row stops.
     func waitForEmailSignIn() async throws {
-        system.openURL(Firebase.providersURL(projectID: projectID))
-        try await waitUntil(.waitingEmailSignIn, every: 5, giveUpAfter: 30 * 60) {
-            (try? await self.firebase.emailSignInEnabled(projectID: self.projectID)) == true
+        var errors = 0
+        let check: () async throws -> Bool = {
+            switch await self.firebase.emailSignIn(projectID: self.projectID) {
+            case .on: return true
+            case .off: errors = 0; return false
+            case .error(let m):
+                errors += 1
+                if errors >= 3 { throw Stop.failed(m) }
+                return false
+            }
         }
+        if try await check() { return }
+        system.openURL(Firebase.providersURL(projectID: projectID))
+        try await waitUntil(.waitingEmailSignIn, every: 5, giveUpAfter: 30 * 60, check)
     }
 
     func backUp() async throws {
@@ -299,7 +350,6 @@ public final class SetupFlow: ObservableObject {
             return
         }
         try await step(.backup) {
-            cancelAllowed = true   // the script discards an unfinished backup
             let r = await script.run(["backup"]) { e in Task { @MainActor in self.show(e) } }
             guard r.succeeded else { throw Stop.failed(r.message) }
             backupPath = r.values["backup_path"] ?? ""
@@ -309,6 +359,7 @@ public final class SetupFlow: ObservableObject {
 
     func install() async throws {
         if await ask(.confirmReplaceArc) != .go { throw Stop.cancelled }
+        var updates = ""
         try await step(.install) {
             while true {
                 try await ensureArcClosed()
@@ -316,26 +367,48 @@ public final class SetupFlow: ObservableObject {
                 cancelAllowed = false   // never stop in the middle of replacing the app
                 let r = await script.run(["install", configFile.path]) { e in Task { @MainActor in self.show(e) } }
                 cancelAllowed = true
-                if r.succeeded { return }
-                if r.message.contains("Could not move the current Arc aside") {
-                    // macOS may block changing another developer's app until the
-                    // user allows Lifeboat in Privacy & Security > App Management.
+                notes += r.warnings.filter { !$0.hasPrefix("Your previous Arc is kept at") }
+                if r.values["installed_project"] == projectID {
+                    updates = r.values["updates"] ?? ""
+                    return
+                }
+                switch r.values["failed_stage"] {
+                case "staging", "move_aside", "put_in_place":
+                    // Nothing was changed. macOS may block replacing another
+                    // developer's app until Lifeboat is allowed in Privacy &
+                    // Security > App Management.
+                    log.write("Install stopped at \(r.values["failed_stage"]!); nothing changed")
                     if await ask(.appManagement) == .go { continue }
                     throw Stop.cancelled
+                case "put_back":
+                    let kept = r.values["previous_app"] ?? ""
+                    throw Stop.failed(r.message + (kept.isEmpty ? "" : "\n\nYour previous Arc is kept at:\n\(kept)\nMove it back to Applications and name it Arc.app."))
+                default:
+                    throw Stop.failed(r.message)
                 }
-                throw Stop.failed(r.message)
             }
         }
         try? FileManager.default.removeItem(at: configFile)
+        if updates != "off" { try await turnOffUpdates() }
+    }
+
+    /// The install could not switch off updates (Arc was open): do only that.
+    func turnOffUpdates() async throws {
+        log.write("Updates were not switched off during install; doing it now")
+        try await ensureArcClosed()
+        screen = .working
+        detail = "Switching off Arc's automatic updates…"
+        let r = await script.run(["updates-off"]) { e in Task { @MainActor in self.show(e) } }
+        if !r.succeeded {
+            notes.append("Arc's automatic updates could not be switched off (\(r.message)). Never accept an Arc update.")
+        }
     }
 
     func afterInstall() async throws {
         while true {
             switch await ask(.openArc) {
-            case .go:
-                return
-            case .cancel:
-                return   // nothing left to undo; finishing signs out
+            case .go, .cancel:
+                return   // finishing signs out
             case .alternate:
                 if try await bringBackSpaces() { return }
             }
@@ -345,19 +418,43 @@ public final class SetupFlow: ObservableObject {
     /// true when done, false when the user stepped back.
     func bringBackSpaces() async throws -> Bool {
         try await ensureArcClosed()
-        let r0 = await script.run(["status"])
-        if let s = r0.values["backup_spaces"], let i = r0.values["backup_items"] { backupCounts = "\(s) spaces, \(i) items" }
+        // The backup shown is the backup restored: its path is passed on.
+        let st = await script.run(["status"])
+        pinnedBackup = st.values["latest_backup"] ?? ""
+        guard !pinnedBackup.isEmpty, let s = st.values["backup_spaces"], let i = st.values["backup_items"] else {
+            throw Stop.failed("No backup that checks out was found, so the sidebar was not changed.")
+        }
+        backupCounts = "\(s) spaces, \(i) items"
         if await ask(.confirmRestore) != .go { return false }
         try await ensureArcClosed()
         screen = .working
         detail = "Bringing back your spaces…"
         cancelAllowed = false
-        let r = await script.run(["restore-sidebar", "--yes"]) { e in Task { @MainActor in self.show(e) } }
+        let r = await script.run(["restore-sidebar", "--yes", pinnedBackup]) { e in Task { @MainActor in self.show(e) } }
         cancelAllowed = true
         guard r.succeeded else { throw Stop.failed(r.message) }
-        detail = "Clearing the empty sidebar Arc uploaded to your database…"
-        try await firebase.clearSidebarCopy(projectID: projectID, uid: uid)
-        log.write("Cleared sync/sidebar/<UID> in the project")
+
+        // The copy Arc may have uploaded to the new database. Look first;
+        // delete only what was listed, shown and confirmed.
+        detail = "Looking at the sidebar copy in your database…"
+        let listing = try await firebase.listSidebarCopy(projectID: projectID, uid: uid)
+        if let why = listing.uncertain {
+            remoteNote = "Lifeboat left the copy in your database alone: \(why)"
+            _ = await ask(.remoteManual)
+            return true
+        }
+        if !listing.documents.isEmpty {
+            remoteCount = listing.documents.count
+            if await ask(.confirmRemoteClear) == .go {
+                screen = .working
+                detail = "Deleting \(remoteCount) documents…"
+                try await firebase.deleteSidebarDocuments(projectID: projectID, uid: uid, documents: listing.documents)
+            } else {
+                remoteNote = "You chose to leave the \(remoteCount) documents in your database."
+                _ = await ask(.remoteManual)
+                return true
+            }
+        }
         _ = await ask(.openArcAgain)
         return true
     }
@@ -416,19 +513,41 @@ public final class SetupFlow: ObservableObject {
         }
     }
 
-    func signOutIfNeeded() async {
-        // Always ask the Firebase tool to sign out, even if sign-in did not
-        // finish: it may have stored a sign-in before it stopped.
-        await firebase.signOut()
-        signedIn = false
+    /// Always asks the Firebase tool to sign out, even if sign-in did not
+    /// finish: it may have stored a sign-in before it stopped.
+    func signOut() async {
+        let r = await firebase.signOut()
+        signOutReport = r
+        log.write("Sign-out: \(r.clean ? "clean" : "NOT clean: \(r.tool), removed from this Mac: \(r.localRemoved)")")
     }
 
     func end(_ s: Screen) {
+        ended = true
         screen = s
         cancelAllowed = false
         log.write("End: \(s)")
         log.flush()
         onFinish?(s)
+    }
+
+    /// What the end screens say about the Google sign-out.
+    public var signOutMessage: String {
+        guard let r = signOutReport else { return "" }
+        return SetupFlow.signOutText(r)
+    }
+
+    nonisolated public static func signOutText(_ r: SignOutReport) -> String {
+        let revoke = "To be sure, remove \"Firebase CLI\" from the apps with access to your Google account: myaccount.google.com/permissions"
+        switch (r.tool, r.localRemoved) {
+        case (.signedOut, true): return "Lifeboat has signed out of Google."
+        case (.notNeeded, true): return "Lifeboat is not signed in to Google."
+        case (.skippedUnverified, true):
+            return "Lifeboat removed its Google sign-in from this Mac, but did not run Google's Firebase tool to sign out, because the tool could not be verified. " + revoke
+        case (.failed, true):
+            return "Lifeboat removed its Google sign-in from this Mac, but Google's Firebase tool could not sign out. " + revoke
+        default:
+            return "Lifeboat could not remove its Google sign-in from this Mac (in ~/Library/Application Support/Lifeboat). " + revoke
+        }
     }
 
     // MARK: - Autopilot (scratch tests only)
@@ -437,8 +556,20 @@ public final class SetupFlow: ObservableObject {
         guard env.scratch, let mode = env.autopilot else { return }
         let c: Choice
         switch s {
-        case .signInIntro: c = mode == "cancel-at-sign-in" ? .cancel : .go
+        case .signInIntro:
+            if mode == "quit-during-sign-in" || mode == "close-during-sign-in" {
+                c = .go
+                let how = mode.hasPrefix("quit") ? "quit" : "close"
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    self.log.write("(autopilot) \(how) while signing in")
+                    self.autopilotQuit?(how)
+                }
+            } else {
+                c = mode == "cancel-at-sign-in" ? .cancel : .go
+            }
         case .openArc: c = mode == "spaces-ok" ? .go : .alternate
+        case .confirmRemoteClear: c = mode == "leave-remote" ? .cancel : .go
         case .rosetta, .appManagement: c = .cancel
         default: c = .go
         }
@@ -457,11 +588,12 @@ public final class SetupFlow: ObservableObject {
         switch screen {
         case .finished: name = "finished"
         case .cancelled: name = "cancelled"
-        case .failed(let m): name = "failed"; message = m
+        case .failed(let m): name = "failed"; message = m.replacingOccurrences(of: "\n", with: " ")
         default: name = "other"
         }
         let steps = Step.allCases.map { "\($0)=\(String(describing: self.steps[$0] ?? .pending))" }.joined(separator: " ")
-        let text = "screen=\(name)\nmessage=\(message)\nproject=\(projectID)\nemail=\(accountEmail)\nsteps=\(steps)\nlog=\(log.file.path)\n"
+        let so = signOutReport.map { "\($0.tool) removed=\($0.localRemoved)" } ?? "none"
+        let text = "screen=\(name)\nmessage=\(message)\nproject=\(projectID)\nemail=\(accountEmail)\nsteps=\(steps)\nsignout=\(so)\nnotes=\(notes.joined(separator: " | "))\nlog=\(log.file.path)\n"
         try? Data(text.utf8).write(to: f)
     }
 }

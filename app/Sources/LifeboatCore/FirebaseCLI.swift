@@ -5,9 +5,15 @@ import CryptoKit
 /// pinned version and SHA-256) plus a few Google REST calls made with the CLI's
 /// own sign-in. The CLI runs with its own private HOME inside Lifeboat's support
 /// folder, so its sign-in never mixes with a Firebase CLI the user may have.
-/// Tokens are only ever read in memory, never logged or copied.
 ///
-/// UNTESTED against Google: tests use FakeFirebase. See README.
+/// Rules:
+/// - The CLI is never started unless the file on disk matches the pin. That
+///   includes sign-out: an unverified tool is not run, and the user is told how
+///   to remove its access in their Google account.
+/// - Nothing the CLI prints during sign-in is logged; only fixed milestones.
+/// - The access token is read in memory only, never logged or copied.
+///
+/// UNTESTED against Google: tests use FakeFirebase. See app/README.md.
 public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
     // firebase.tools/bin/macos/v15.40.0 redirects to the GitHub release asset
     // firebase-tools-macos of firebase/firebase-tools v15.40.0, whose published
@@ -19,6 +25,12 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
 
     let log: Log
     let root: URL          // <support>/firebase
+    let pinSHA256: String
+    let pinSize: Int64
+    let download: @Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL
+    /// Called right before any start of the CLI (tests count launches).
+    let willLaunch: @Sendable ([String]) -> Void
+
     var binary: URL { root.appendingPathComponent("bin/firebase") }
     var cliHome: URL { root.appendingPathComponent("home", isDirectory: true) }
     var work: URL { root.appendingPathComponent("work", isDirectory: true) }
@@ -26,34 +38,77 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
 
     private let lock = NSLock()
     private var current: PTYProcess?
+    private var verifiedStamp: FileStamp?
 
-    public init(supportDir: URL, log: Log) {
+    public init(supportDir: URL, log: Log,
+                pinSHA256: String = FirebaseCLI.sha256, pinSize: Int64 = FirebaseCLI.size,
+                download: (@Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL)? = nil,
+                willLaunch: @escaping @Sendable ([String]) -> Void = { _ in }) {
         self.root = supportDir.appendingPathComponent("firebase", isDirectory: true)
         self.log = log
+        self.pinSHA256 = pinSHA256
+        self.pinSize = pinSize
+        self.download = download ?? { url, progress in
+            try await Downloader(progress: progress, expected: FirebaseCLI.size).download(url)
+        }
+        self.willLaunch = willLaunch
     }
 
     // MARK: - Tools
 
     public func prepare(progress: @escaping @Sendable (Double) -> Void) async throws {
-        try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: cliHome, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        if FirebaseCLI.needsRosetta() { throw FirebaseError.rosettaNeeded }
-        if FileManager.default.fileExists(atPath: binary.path), (try? FirebaseCLI.verify(binary)) == true {
+        let fm = FileManager.default
+        try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createDirectory(at: cliHome, withIntermediateDirectories: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        if isVerified() {
+            if FirebaseCLI.needsRosetta() { throw FirebaseError.rosettaNeeded }
             log.write("Firebase CLI \(FirebaseCLI.version) already present and verified")
             progress(1)
             return
         }
-        log.write("Downloading the Firebase CLI \(FirebaseCLI.version) from \(FirebaseCLI.downloadURL)")
-        let tmp = try await Downloader(progress: progress, expected: FirebaseCLI.size).download(FirebaseCLI.downloadURL)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        guard try FirebaseCLI.verify(tmp) else {
-            throw FirebaseError.failed("The Firebase tool did not match its published checksum, so it was not used.")
+        // A file that does not match is removed first, so nothing can run it later.
+        if fm.fileExists(atPath: binary.path) {
+            log.write("The Firebase CLI on disk does not match the pin; removing it")
+            try fm.removeItem(at: binary)
         }
-        try? FileManager.default.removeItem(at: binary)
-        try FileManager.default.moveItem(at: tmp, to: binary)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        if FirebaseCLI.needsRosetta() { throw FirebaseError.rosettaNeeded }
+        log.write("Downloading the Firebase CLI \(FirebaseCLI.version) from \(FirebaseCLI.downloadURL)")
+        let tmp = try await download(FirebaseCLI.downloadURL, progress)
+        defer { try? fm.removeItem(at: tmp) }
+        guard (try? FirebaseCLI.verify(tmp, sha256: pinSHA256, size: pinSize)) == true else {
+            throw FirebaseError.failed("Google's Firebase tool did not match its published checksum, so it was not used.")
+        }
+        try fm.moveItem(at: tmp, to: binary)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+        guard isVerified() else { throw FirebaseError.failed("Google's Firebase tool could not be checked after download.") }
         log.write("Firebase CLI verified (size and SHA-256)")
+    }
+
+    struct FileStamp: Equatable { let size: Int64; let modified: Date; let inode: UInt64 }
+
+    func stamp(_ url: URL) -> FileStamp? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (a[.type] as? FileAttributeType) == .typeRegular,
+              let size = (a[.size] as? NSNumber)?.int64Value,
+              let mod = a[.modificationDate] as? Date,
+              let ino = (a[.systemFileNumber] as? NSNumber)?.uint64Value else { return nil }
+        return FileStamp(size: size, modified: mod, inode: ino)
+    }
+
+    /// The file on disk matches the pin. Hashed again whenever the file changed.
+    func isVerified() -> Bool {
+        guard let s = stamp(binary) else { return false }
+        if lock.withLock({ verifiedStamp }) == s { return true }
+        guard (try? FirebaseCLI.verify(binary, sha256: pinSHA256, size: pinSize)) == true else { return false }
+        lock.withLock { verifiedStamp = s }
+        return true
+    }
+
+    func requireVerified() throws {
+        guard isVerified() else {
+            throw FirebaseError.failed("Google's Firebase tool is missing or does not match its published checksum, so Lifeboat did not run it.")
+        }
     }
 
     /// Size and SHA-256 must match the pinned release.
@@ -99,9 +154,12 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
 
     struct Output { let code: Int32; let stdout: String; let stderr: String }
 
-    /// Runs the CLI. `quiet` keeps its output out of the log (config files).
-    func cli(_ args: [String], directory: URL? = nil, quiet: Bool = false) async throws -> Output {
-        log.write("$ firebase \(args.joined(separator: " "))")
+    /// Runs the CLI, only if verified. Logged: the command and the exit status;
+    /// the output stays in memory.
+    func cli(_ args: [String], directory: URL? = nil) async throws -> Output {
+        try requireVerified()
+        log.write("$ firebase \(args.first ?? "")")
+        willLaunch(args)
         let p = Process()
         p.executableURL = binary
         p.arguments = args
@@ -138,53 +196,52 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             g.notify(queue: .global()) { c.resume() }
         }
+        log.write("  (exit \(code))")
         if Task.isCancelled { throw FirebaseError.cancelled }
-        let o = Output(code: code, stdout: String(decoding: outData.data, as: UTF8.self),
-                       stderr: String(decoding: errData.data, as: UTF8.self))
-        log.write("  (exit \(code))" + (quiet ? "" : " " + FirebaseCLI.short(o.stdout + o.stderr)))
-        return o
+        return Output(code: code, stdout: String(decoding: outData.data, as: UTF8.self),
+                      stderr: String(decoding: errData.data, as: UTF8.self))
     }
 
-    static func short(_ s: String) -> String {
-        let one = s.replacingOccurrences(of: "\n", with: " ")
-        return one.count > 600 ? String(one.prefix(600)) + "…" : one
-    }
-
-    /// Runs with --json; returns "result" or throws with the CLI's error text.
+    /// Runs with --json; returns "result" or throws with the CLI's error text
+    /// (which is logged, masked).
     func cliJSON(_ args: [String], directory: URL? = nil) async throws -> Any? {
         let o = try await cli(args + ["--json"], directory: directory)
         let obj = o.stdout.data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
         if o.code == 0, obj?["status"] as? String == "success" { return obj?["result"] }
-        let msg = (obj?["error"] as? String) ?? FirebaseCLI.short(o.stderr.isEmpty ? o.stdout : o.stderr)
-        throw FirebaseError.failed(msg.isEmpty ? "The Firebase tool stopped (exit \(o.code))." : msg)
+        let raw = (obj?["error"] as? String) ?? "The Firebase tool stopped (exit \(o.code))."
+        let msg = String(Log.redact(raw).prefix(400))
+        log.write("  error: \(msg)")
+        throw FirebaseError.failed(msg)
     }
 
     // MARK: - Sign-in
 
     public func signIn(onURL: @escaping @Sendable (URL) -> Void) async throws -> String {
+        try requireVerified()
+        log.write("Google sign-in: starting the Firebase tool's browser sign-in")
+        willLaunch(["login"])
         let pty = PTYProcess(executable: binary, arguments: ["login"], environment: cliEnvironment, directory: work)
         lock.withLock { current = pty }
         defer { lock.withLock { current = nil } }
-        let state = LoginState()
+        let monitor = LoginMonitor()
         let log = self.log
         let code = try await pty.run { chunk in
-            let text = FirebaseCLI.stripANSI(chunk)
-            let (answers, url) = state.feed(text)
-            for a in answers { pty.send(a) }
-            if let url { onURL(url) }
-            for line in text.split(separator: "\n") where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-                log.write("  login: \(line)")
-            }
+            let r = monitor.feed(chunk)
+            for a in r.answers { pty.send(a) }
+            if let url = r.url { onURL(url) }
+            // Only fixed milestones are logged, never the tool's own output.
+            for m in r.milestones { log.write("Google sign-in: \(m)") }
+            if r.remoteFallback { pty.terminate() }
         }
+        log.write("Google sign-in: the tool ended (exit \(code))")
         if Task.isCancelled { throw FirebaseError.cancelled }
-        guard code == 0, let email = state.email else {
+        if monitor.fellBackToRemote {
+            throw FirebaseError.failed("Google's Firebase tool could not use this Mac's browser for the sign-in, so Lifeboat stopped it.")
+        }
+        guard code == 0, let email = monitor.email else {
             throw FirebaseError.failed("The Google sign-in did not finish.")
         }
         return email
-    }
-
-    static func stripANSI(_ s: String) -> String {
-        s.replacingOccurrences(of: #"\u{1B}\[[0-9;?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
     }
 
     // MARK: - Project
@@ -227,7 +284,7 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
     public func downloadConfig(projectID: String, appID: String, to file: URL) async throws {
         try? FileManager.default.removeItem(at: file)
         let o = try await cli(["apps:sdkconfig", "IOS", appID, "--project", projectID, "--out", file.path,
-                               "--non-interactive"], quiet: true)
+                               "--non-interactive"])
         guard o.code == 0, FileManager.default.fileExists(atPath: file.path) else {
             throw FirebaseError.failed("Could not download the app's GoogleService-Info.plist.")
         }
@@ -251,11 +308,33 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         }
     }
 
-    public func emailSignInEnabled(projectID: String) async throws -> Bool {
-        let url = URL(string: "https://identitytoolkit.googleapis.com/admin/v2/projects/\(projectID)/config")!
-        let (status, json) = try await rest("GET", url, body: nil, project: projectID)
-        guard status == 200, let email = ((json?["signIn"] as? [String: Any])?["email"] as? [String: Any]) else { return false }
-        return email["enabled"] as? Bool == true && email["passwordRequired"] as? Bool != false
+    var configURL: (String) -> URL {
+        { URL(string: "https://identitytoolkit.googleapis.com/admin/v2/projects/\($0)/config")! }
+    }
+
+    public func emailSignIn(projectID: String) async -> EmailSignInState {
+        do {
+            let (status, json) = try await rest("GET", configURL(projectID), body: nil, project: projectID)
+            // 404: Authentication not set up yet in the console, which is
+            // what the user is about to do.
+            if status == 404 { return .off }
+            guard status == 200 else { return .error(FirebaseCLI.apiError("Reading the sign-in settings", status, json)) }
+            let email = (json?["signIn"] as? [String: Any])?["email"] as? [String: Any]
+            let on = email?["enabled"] as? Bool == true && email?["passwordRequired"] as? Bool != false
+            return on ? .on : .off
+        } catch {
+            return .error("Reading the sign-in settings failed: \(error.localizedDescription)")
+        }
+    }
+
+    public func disableSignUp(projectID: String) async throws {
+        let url = URL(string: configURL(projectID).absoluteString + "?updateMask=client.permissions.disabledUserSignup")!
+        let body: [String: Any] = ["client": ["permissions": ["disabledUserSignup": true]]]
+        let (status, json) = try await rest("PATCH", url, body: body, project: projectID)
+        guard status == 200 else { throw FirebaseError.failed(FirebaseCLI.apiError("Turning off sign-ups", status, json)) }
+        let (s2, j2) = try await rest("GET", configURL(projectID), body: nil, project: projectID)
+        let off = ((j2?["client"] as? [String: Any])?["permissions"] as? [String: Any])?["disabledUserSignup"] as? Bool
+        guard s2 == 200, off == true else { throw FirebaseError.failed("Sign-ups did not read back as off.") }
     }
 
     public func createAccount(projectID: String, email: String, password: String) async throws -> String {
@@ -267,17 +346,6 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         return uid
     }
 
-    public func disableSignUp(projectID: String) async throws {
-        let url = URL(string: "https://identitytoolkit.googleapis.com/admin/v2/projects/\(projectID)/config?updateMask=client.permissions.disabledUserSignup")!
-        let body: [String: Any] = ["client": ["permissions": ["disabledUserSignup": true]]]
-        let (status, json) = try await rest("PATCH", url, body: body, project: projectID)
-        guard status == 200 else { throw FirebaseError.failed(FirebaseCLI.apiError("Turning off sign-ups", status, json)) }
-        let check = URL(string: "https://identitytoolkit.googleapis.com/admin/v2/projects/\(projectID)/config")!
-        let (s2, j2) = try await rest("GET", check, body: nil, project: projectID)
-        let off = ((j2?["client"] as? [String: Any])?["permissions"] as? [String: Any])?["disabledUserSignup"] as? Bool
-        guard s2 == 200, off == true else { throw FirebaseError.failed("Sign-ups did not read back as off.") }
-    }
-
     public func deployRules(projectID: String, rules: String) async throws {
         let dir = work.appendingPathComponent("rules-\(projectID)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -286,26 +354,113 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         _ = try await cliJSON(["deploy", "--only", "firestore:rules", "--project", projectID, "--non-interactive"], directory: dir)
     }
 
-    public func clearSidebarCopy(projectID: String, uid: String) async throws {
-        guard Firebase.isValidUID(uid) else { throw FirebaseError.failed("Unexpected account UID.") }
-        _ = try await cliJSON(["firestore:delete", "sync/sidebar/\(uid)", "--recursive", "--force",
-                               "--project", projectID, "--non-interactive"])
+    // MARK: - The remote sidebar copy
+
+    static let maxDocuments = 1000
+
+    func sidebarPrefix(_ projectID: String, _ uid: String) -> String {
+        "projects/\(projectID)/databases/(default)/documents/sync/sidebar/\(uid)"
     }
 
-    public func signOut() async {
-        let p = lock.withLock { current }
-        p?.terminate()
-        if FileManager.default.fileExists(atPath: binary.path), FileManager.default.fileExists(atPath: configstore.path) {
-            _ = try? await cli(["logout", "--non-interactive"])
-        }
-        // Forget everything the CLI kept: tokens, account, debug logs.
-        try? FileManager.default.removeItem(at: configstore)
-        if let items = try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil) {
-            for i in items where i.lastPathComponent.hasSuffix(".log") || i.lastPathComponent.hasPrefix("rules-") {
-                try? FileManager.default.removeItem(at: i)
+    public func listSidebarCopy(projectID: String, uid: String) async throws -> RemoteListing {
+        guard Firebase.isValidUID(uid) else { throw FirebaseError.failed("Unexpected account UID.") }
+        let prefix = sidebarPrefix(projectID, uid)
+        var docs: [RemoteDocument] = []
+        var token: String?
+        repeat {
+            var c = URLComponents(string: "https://firestore.googleapis.com/v1/\(prefix)")!
+            c.queryItems = [URLQueryItem(name: "pageSize", value: "300"), URLQueryItem(name: "showMissing", value: "true")]
+                + (token.map { [URLQueryItem(name: "pageToken", value: $0)] } ?? [])
+            let (status, json) = try await rest("GET", c.url!, body: nil, project: projectID)
+            guard status == 200 else { throw FirebaseError.failed(FirebaseCLI.apiError("Listing the sidebar in your database", status, json)) }
+            for d in (json?["documents"] as? [[String: Any]]) ?? [] {
+                guard let name = d["name"] as? String, name.hasPrefix(prefix + "/"),
+                      !name.dropFirst(prefix.count + 1).contains("/") else {
+                    return RemoteListing(documents: [], uncertain: "The database answered with a document outside sync/sidebar/<UID>.")
+                }
+                guard let updated = d["updateTime"] as? String else {
+                    // showMissing: a "missing" document only holds nested data.
+                    return RemoteListing(documents: [], uncertain: "A document there holds nested data.")
+                }
+                docs.append(RemoteDocument(name: name, updateTime: updated))
+            }
+            if docs.count > FirebaseCLI.maxDocuments {
+                return RemoteListing(documents: [], uncertain: "There are more than \(FirebaseCLI.maxDocuments) documents.")
+            }
+            token = json?["nextPageToken"] as? String
+        } while token != nil
+        for d in docs {
+            let url = URL(string: "https://firestore.googleapis.com/v1/\(d.name):listCollectionIds")!
+            let (status, json) = try await rest("POST", url, body: ["pageSize": 1], project: projectID)
+            guard status == 200 else { throw FirebaseError.failed(FirebaseCLI.apiError("Checking a document", status, json)) }
+            if let ids = json?["collectionIds"] as? [String], !ids.isEmpty {
+                return RemoteListing(documents: [], uncertain: "A document there holds nested data.")
             }
         }
-        log.write("Signed out of Google; the Firebase tool's sign-in was removed.")
+        return RemoteListing(documents: docs, uncertain: nil)
+    }
+
+    public func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws {
+        let prefix = sidebarPrefix(projectID, uid)
+        for d in documents {
+            guard Firebase.isValidUID(uid), d.name.hasPrefix(prefix + "/"), !d.name.dropFirst(prefix.count + 1).contains("/") else {
+                throw FirebaseError.failed("Refusing to delete a document outside sync/sidebar/<UID>.")
+            }
+        }
+        var deleted = 0
+        for d in documents {
+            var c = URLComponents(string: "https://firestore.googleapis.com/v1/\(d.name)")!
+            // Only if unchanged since it was listed and shown to the user.
+            c.queryItems = [URLQueryItem(name: "currentDocument.updateTime", value: d.updateTime)]
+            let (status, json) = try await rest("DELETE", c.url!, body: nil, project: projectID)
+            guard status == 200 else {
+                throw FirebaseError.failed(FirebaseCLI.apiError("Deleting document \(deleted + 1) of \(documents.count) (it may have changed since it was listed; nothing after it was deleted)", status, json))
+            }
+            deleted += 1
+        }
+        log.write("Deleted \(deleted) listed documents in sync/sidebar/<UID>")
+    }
+
+    // MARK: - Sign-out
+
+    public var hasStoredSignIn: Bool { FileManager.default.fileExists(atPath: configstore.path) }
+
+    public func signOut() async -> SignOutReport {
+        lock.withLock { current }?.terminate()
+        guard hasStoredSignIn else {
+            log.write("Sign-out: no stored sign-in")
+            return SignOutReport(tool: .notNeeded, localRemoved: true)
+        }
+        var tool: SignOutReport.Tool
+        if isVerified() {
+            do {
+                let o = try await cli(["logout", "--non-interactive"])
+                tool = o.code == 0 ? .signedOut : .failed("The Firebase tool could not sign out (exit \(o.code)).")
+            } catch {
+                tool = .failed("The Firebase tool could not sign out.")
+            }
+        } else {
+            tool = .skippedUnverified
+            log.write("Sign-out: the Firebase tool is not verified, so it was not run")
+        }
+        let removed = forgetLocal()
+        log.write("Sign-out: tool \(tool), stored sign-in removed: \(removed)")
+        return SignOutReport(tool: tool, localRemoved: removed)
+    }
+
+    public func forgetStoredSignInNow() { _ = forgetLocal() }
+
+    /// Removes the stored sign-in and the tool's debug logs; true when the
+    /// sign-in file is gone afterwards.
+    func forgetLocal() -> Bool {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: configstore.path) { try? fm.removeItem(at: configstore) }
+        if let items = try? fm.contentsOfDirectory(at: work, includingPropertiesForKeys: nil) {
+            for i in items where i.lastPathComponent.hasSuffix(".log") || i.lastPathComponent.hasPrefix("rules-") {
+                try? fm.removeItem(at: i)
+            }
+        }
+        return !fm.fileExists(atPath: configstore.path)
     }
 
     // MARK: - REST
@@ -322,7 +477,7 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         }
         let now = Date().timeIntervalSince1970 * 1000
         if let (t, exp) = read(), exp - now > 300_000 { return t }
-        _ = try await cli(["projects:list", "--json"], quiet: true)
+        _ = try await cli(["projects:list", "--json"])
         guard let (t, _) = read() else { throw FirebaseError.failed("Not signed in to Google.") }
         return t
     }
@@ -338,8 +493,8 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
         }
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        // Only the method, the address without query, and the status are logged.
-        log.write("  \(method) \(url.host ?? "")\(url.path) -> \(status)")
+        // Only the method, the host and the status are logged.
+        log.write("  \(method) \(url.host ?? "") -> \(status)")
         return (status, try? JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
@@ -360,43 +515,73 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
 
     static func apiError(_ what: String, _ status: Int, _ json: [String: Any]?) -> String {
         let m = ((json?["error"] as? [String: Any])?["message"] as? String) ?? "HTTP \(status)"
-        return "\(what) failed: \(m)"
+        return "\(what) failed: \(Log.redact(m).prefix(300))"
     }
 }
 
 final class DataBox: @unchecked Sendable { var data = Data() }
 
-/// Reads `firebase login` output: answers its two yes/no questions with "no"
-/// (no Gemini, no usage reporting), notes the sign-in URL and the account.
-final class LoginState: @unchecked Sendable {
+/// Reads `firebase login` output, kept whole in memory (prompts split across
+/// reads are still recognised). It answers the tool's two yes/no questions
+/// with "no" (no Gemini, no usage reporting), notes the sign-in URL and the
+/// account, and spots the remote-login fallback, which Lifeboat does not use.
+/// It reports fixed milestones for the log; the output itself is never logged.
+final class LoginMonitor: @unchecked Sendable {
+    struct Update {
+        var answers: [String] = []
+        var url: URL?
+        var milestones: [String] = []
+        var remoteFallback = false
+    }
+
     private let lock = NSLock()
     private var text = ""
     private var answeredGemini = false
     private var answeredUsage = false
     private var sentURL = false
     private(set) var email: String?
+    private(set) var fellBackToRemote = false
 
-    func feed(_ chunk: String) -> ([String], URL?) {
-        lock.lock(); defer { lock.unlock() }
-        text += chunk
-        var answers: [String] = []
-        if !answeredGemini, text.contains("Enable Gemini in Firebase features?") {
-            answeredGemini = true
-            answers.append("n\r")
+    func feed(_ chunk: String) -> Update {
+        lock.withLock {
+            text += FirebaseCLI.stripANSI(chunk)
+            var u = Update()
+            if !answeredGemini, text.contains("Enable Gemini in Firebase features?") {
+                answeredGemini = true
+                u.answers.append("n\r")
+                u.milestones.append("answered the Gemini question with no")
+            }
+            if !answeredUsage, text.contains("Allow Firebase to collect CLI") {
+                answeredUsage = true
+                u.answers.append("n\r")
+                u.milestones.append("answered the usage-reporting question with no")
+            }
+            if !sentURL, let r = text.range(of: #"https://accounts\.google\.com/[^\s]+"#, options: .regularExpression) {
+                // Only use a URL that is complete (followed by a line break).
+                if text[r.upperBound...].contains("\n") {
+                    sentURL = true
+                    u.url = URL(string: String(text[r]))
+                    u.milestones.append("the sign-in page is ready")
+                }
+            }
+            if !fellBackToRemote, text.contains("firebase login <authorizationCode>")
+                || text.contains("Take note of your session ID") || text.contains("on any device and follow the instructions") {
+                fellBackToRemote = true
+                u.remoteFallback = true
+                u.milestones.append("the tool offered a remote sign-in instead; stopping it")
+            }
+            if email == nil, let r = text.range(of: #"Logged in as [^\s]+"#, options: .regularExpression) {
+                email = String(text[r].dropFirst("Logged in as ".count))
+                u.milestones.append("signed in")
+            }
+            return u
         }
-        if !answeredUsage, text.contains("Allow Firebase to collect CLI") {
-            answeredUsage = true
-            answers.append("n\r")
-        }
-        var url: URL?
-        if !sentURL, let r = text.range(of: #"https://accounts\.google\.com/[^\s]+"#, options: .regularExpression) {
-            sentURL = true
-            url = URL(string: String(text[r]))
-        }
-        if email == nil, let r = text.range(of: #"Logged in as [^\s]+"#, options: .regularExpression) {
-            email = String(text[r].dropFirst("Logged in as ".count))
-        }
-        return (answers, url)
+    }
+}
+
+extension FirebaseCLI {
+    static func stripANSI(_ s: String) -> String {
+        s.replacingOccurrences(of: #"\u{1B}\[[0-9;?]*[ -/]*[@-~]"#, with: "", options: .regularExpression)
     }
 }
 

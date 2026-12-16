@@ -26,6 +26,7 @@ public struct ScriptResult: Sendable {
     public let exitCode: Int32
     public let values: [String: String]
     public let errors: [String]
+    public let warnings: [String]
     public var succeeded: Bool { exitCode == 0 }
     public var message: String { errors.last ?? "The step stopped (exit \(exitCode))." }
 }
@@ -91,7 +92,7 @@ public final class ScriptRunner: @unchecked Sendable {
             DispatchQueue.global().async { readDone.wait(); c.resume() }
         }
         log.write("  (exit \(code))")
-        return ScriptResult(exitCode: code, values: collector.values, errors: collector.errors)
+        return ScriptResult(exitCode: code, values: collector.values, errors: collector.errors, warnings: collector.warnings)
     }
 }
 
@@ -99,6 +100,7 @@ final class EventCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var _values: [String: String] = [:]
     private var _errors: [String] = []
+    private var _warnings: [String] = []
     func add(_ e: ScriptEvent) {
         lock.lock(); defer { lock.unlock() }
         switch e.kind {
@@ -106,11 +108,14 @@ final class EventCollector: @unchecked Sendable {
             if let (k, v) = e.keyValue { _values[k] = v }
         case .error:
             _errors.append(e.text)
+        case .warn:
+            _warnings.append(e.text)
         default: break
         }
     }
     var values: [String: String] { lock.lock(); defer { lock.unlock() }; return _values }
     var errors: [String] { lock.lock(); defer { lock.unlock() }; return _errors }
+    var warnings: [String] { lock.lock(); defer { lock.unlock() }; return _warnings }
 }
 
 /// Splits a byte stream into lines.

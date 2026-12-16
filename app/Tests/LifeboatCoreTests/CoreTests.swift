@@ -22,6 +22,29 @@ final class CoreTests: XCTestCase {
         XCTAssertFalse(s.contains("zz"))
     }
 
+    /// Synthetic secrets of the kinds a sign-in can print.
+    func testRedactionOfSessionsAndLongTokens() {
+        let secrets = ["SYNTHsession7Q2w", "SYNTHattest9xYz", "SYNTHcode3Lmn0p",
+                       "SyntheticTokenAbcdefghij0123456789KLMNOP", "SYNTHhint4Rt"]
+        let lines = [
+            "https://auth.firebase.tools/login?session=SYNTHsession7Q2w&attestation=SYNTHattest9xYz",
+            "Take note of your session ID: SYNTHsession7Q2w",
+            "firebase login SYNTHcode3Lmn0p --authorization-code SYNTHcode3Lmn0p",
+            "authorization code: SYNTHcode3Lmn0p",
+            "value SyntheticTokenAbcdefghij0123456789KLMNOP end",
+            "https://accounts.google.com/o/oauth2/auth?login_hint=SYNTHhint4Rt&code_challenge=SYNTHcode3Lmn0p",
+        ]
+        for l in lines {
+            let r = Log.redact(l)
+            for s in secrets where l.contains(s) {
+                XCTAssertFalse(r.contains(s), "\(s) left in: \(r)")
+            }
+        }
+        // Paths and short words stay readable.
+        XCTAssertEqual(Log.redact("Backup complete: /x/Arc-Lifeboat-Backup-2026-12-16_101010"),
+                       "Backup complete: /x/Arc-Lifeboat-Backup-2026-12-16_101010")
+    }
+
     func testRulesAndIDs() {
         let uid = "AbCdEfGhIjKlMnOpQrSt1234"
         XCTAssertTrue(Firebase.isValidUID(uid))
@@ -38,19 +61,37 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(DatabaseLocation.defaultFor(Locale(identifier: "ja_JP")), .unitedStates)
     }
 
-    func testLoginStateAnswersOnceAndReadsAccount() {
-        let s = LoginState()
-        var (a, u) = s.feed("? Enable Gemini in Firebase features? (Y/n) ")
-        XCTAssertEqual(a, ["n\r"])
-        XCTAssertNil(u)
-        (a, _) = s.feed(" n\n? Allow Firebase to collect CLI and Emulator Suite usage (Y/n) ")
-        XCTAssertEqual(a, ["n\r"])
-        (a, u) = s.feed("\nVisit this URL:\nhttps://accounts.google.com/o/oauth2/auth?client_id=1&x=2\n")
-        XCTAssertEqual(a, [])
-        XCTAssertEqual(u?.host, "accounts.google.com")
-        (_, u) = s.feed("✔  Success! Logged in as someone@example.com\n")
-        XCTAssertNil(u)
-        XCTAssertEqual(s.email, "someone@example.com")
+    func testLoginMonitorPromptsSplitAcrossReads() {
+        let m = LoginMonitor()
+        var u = m.feed("? Enable Gemini in Fi")
+        XCTAssertEqual(u.answers, [])
+        u = m.feed("rebase features? (Y/n) ")
+        XCTAssertEqual(u.answers, ["n\r"])
+        u = m.feed(" n\n? Allow Firebase to coll")
+        XCTAssertEqual(u.answers, [])
+        u = m.feed("ect CLI and Emulator Suite usage (Y/n) ")
+        XCTAssertEqual(u.answers, ["n\r"])
+        // A URL split across reads is used only once complete.
+        u = m.feed("\nVisit this URL:\nhttps://accounts.google.com/o/oauth2/auth?client_id=1&state=SYNTHst")
+        XCTAssertNil(u.url)
+        u = m.feed("ate42&code_challenge=SYNTHch\n")
+        XCTAssertEqual(u.url?.absoluteString, "https://accounts.google.com/o/oauth2/auth?client_id=1&state=SYNTHstate42&code_challenge=SYNTHch")
+        u = m.feed("\u{1B}[32m✔\u{1B}[0m  Success! Logged in as someone@example.com\n")
+        XCTAssertEqual(m.email, "someone@example.com")
+        XCTAssertFalse(m.fellBackToRemote)
+        // The milestones (what is logged) are fixed texts.
+        XCTAssertEqual(u.milestones, ["signed in"])
+    }
+
+    func testLoginMonitorStopsAtRemoteFallback() {
+        let m = LoginMonitor()
+        let first = m.feed("To sign in to the Firebase CLI:\n1. Take note of the ses")
+        XCTAssertFalse(first.remoteFallback)
+        let u = m.feed("sion ID:\n   SYNTHsession99\n2. Visit the URL below on any device and follow the instructions\n   https://auth.firebase.tools/login?session=SYNTHsession99\n")
+        XCTAssertTrue(u.remoteFallback)
+        XCTAssertTrue(m.fellBackToRemote)
+        XCTAssertNil(u.url)
+        XCTAssertFalse(u.milestones.joined().contains("SYNTH"))
     }
 
     func testChecksumVerification() throws {
@@ -69,7 +110,8 @@ final class GuardTests: XCTestCase {
         let dir = try TestDir()
         let g = ScratchGuard(root: dir.path)
         XCTAssertNoThrow(try g.check(dir.path + "/home/Library/Logs", "x"))
-        XCTAssertThrowsError(try g.check("/Applications/Arc.app", "x"))
+        XCTAssertThrowsError(try g.check(dir.sibling + "/Arc.app", "x"))
+        XCTAssertThrowsError(try g.check(dir.path + "/../" + (dir.sibling as NSString).lastPathComponent, "x"))
         XCTAssertThrowsError(try g.check(dir.path + "/../x", "x"))
         XCTAssertThrowsError(try g.check("relative/x", "x"))
         try FileManager.default.createSymbolicLink(atPath: dir.path + "/link", withDestinationPath: "/tmp")
@@ -86,7 +128,8 @@ final class GuardTests: XCTestCase {
 
     func testScratchRefusesRealPaths() throws {
         let dir = try TestDir()
-        for (k, v) in [("LIFEBOAT_APP", "/Applications/Arc.app"), ("HOME", NSHomeDirectory()),
+        for (k, v) in [("LIFEBOAT_APP", dir.sibling + "/Arc.app"), ("HOME", dir.sibling),
+                       ("LIFEBOAT_SCRIPT", dir.sibling + "/lifeboat"), ("LIFEBOAT_RELEASE_ZIP", dir.sibling + "/none.zip"),
                        ("LIFEBOAT_PREFS_DOMAIN", "company.thebrowser.Browser"), ("LIFEBOAT_PROCESS", "Arc")] {
             var env = dir.scratchEnv()
             env[k] = v
@@ -95,6 +138,10 @@ final class GuardTests: XCTestCase {
         var env = dir.scratchEnv()
         env["LIFEBOAT_APP"] = nil
         XCTAssertThrowsError(try AppEnvironment.load(env, bundledScript: URL(fileURLWithPath: "/x")))
+        env = dir.scratchEnv()
+        env["LIFEBOAT_RELEASE_ZIP"] = nil
+        XCTAssertThrowsError(try AppEnvironment.load(env, bundledScript: URL(fileURLWithPath: "/x")))
+        XCTAssertNoThrow(try AppEnvironment.load(dir.scratchEnv(), bundledScript: URL(fileURLWithPath: "/x")))
     }
 
     func testRealModeDropsTestSettings() throws {
@@ -109,15 +156,22 @@ final class GuardTests: XCTestCase {
     }
 }
 
-/// A scratch folder named like the harness's, under the temp folder.
+/// A scratch folder named like the harness's, under the temp folder, with a
+/// sibling folder that stands for "outside" (the guards must refuse it; the
+/// tests never name a real path of this Mac).
 final class TestDir {
     let url: URL
     var path: String { url.path }
+    let sibling: String
 
     init() throws {
         let base = ScratchGuard.realPath(NSTemporaryDirectory())!
-        url = URL(fileURLWithPath: base).appendingPathComponent("lifeboat-unit.\(UUID().uuidString.prefix(8))")
+        let id = UUID().uuidString.prefix(8)
+        url = URL(fileURLWithPath: base).appendingPathComponent("lifeboat-unit.\(id)")
+        sibling = base + "/lifeboat-unit.\(id)-outside"
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: sibling, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: path + "/release.zip", contents: Data("not a real zip".utf8))
     }
 
     func scratchEnv() -> [String: String] {
@@ -132,6 +186,7 @@ final class TestDir {
             "LIFEBOAT_TRASH_DIR": path + "/trash",
             "LIFEBOAT_PREFS_DOMAIN": path + "/prefs/test",
             "LIFEBOAT_PROCESS": "LbFake1",
+            "LIFEBOAT_RELEASE_ZIP": path + "/release.zip",
         ]
     }
 }

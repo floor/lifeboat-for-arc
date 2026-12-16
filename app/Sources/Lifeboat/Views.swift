@@ -19,7 +19,10 @@ struct FlowView: View {
             .padding(28)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .onAppear { if flow.env.autopilot != nil { WelcomeView.autopilotStart(flow) } }
+        .task {
+            await flow.recoverEarlierSignIn()
+            if flow.env.autopilot != nil { WelcomeView.autopilotStart(flow) }
+        }
     }
 }
 
@@ -51,6 +54,9 @@ struct WelcomeView: View {
             .font(.callout)
             Text("It asks you to click twice in Google's website along the way, and before it replaces Arc.")
                 .font(.callout).foregroundStyle(.secondary)
+            if !flow.startupNote.isEmpty {
+                Text(flow.startupNote).font(.callout).foregroundStyle(.orange)
+            }
 
             Form {
                 TextField("Email for your Arc account", text: $email)
@@ -149,9 +155,23 @@ struct RunView: View {
         case .openArc:
             OpenArcView(flow: flow)
         case .confirmRestore:
-            Ask(text: "Bring back your spaces? Lifeboat will replace Arc's sidebar on this Mac with the one from your backup (\(flow.backupCounts)), keeping a copy of the current one. Then it clears the empty sidebar Arc uploaded to your new database (only that), so it cannot overwrite the restore.",
+            Ask(text: "Bring back your spaces? Lifeboat will replace Arc's sidebar on this Mac with the one from your backup (\(flow.backupCounts), in \(flow.pinnedBackup)), keeping a copy of the current one. Afterwards it shows you what Arc saved in your new database, before deleting anything.",
                 primary: "Bring Back My Spaces", action: { flow.choose(.go) },
                 secondary: "Not Now", secondaryAction: { flow.choose(.cancel) })
+        case .confirmRemoteClear:
+            Ask(text: "Your spaces are back on this Mac. Arc already saved \(flow.remoteCount) sidebar documents in your new database (sync/sidebar/\(flow.uid)), from after you signed in. If they stay, Arc may download them over your restored spaces. Delete exactly these \(flow.remoteCount) documents? Nothing else in your database is touched.",
+                primary: "Delete \(flow.remoteCount) Documents", action: { flow.choose(.go) },
+                secondary: "Leave Them", secondaryAction: { flow.choose(.cancel) })
+        case .remoteManual:
+            VStack(alignment: .leading, spacing: 12) {
+                Text(flow.remoteNote).fixedSize(horizontal: false, vertical: true)
+                Text("Before you open Arc: in the Firebase console, open Firestore, Data, sync, sidebar, \(flow.uid). If it holds only what Arc made since you signed in, delete those documents there. If you are not sure, don't open Arc yet: it could download that copy over your restored spaces. Deleting in the console cannot be undone.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Open the Firebase Console", action: flow.openAgain)
+                    Button("Finish") { flow.choose(.go) }.keyboardShortcut(.defaultAction)
+                }
+            }
         case .openArcAgain:
             Ask(text: "Done. Open Arc again: your spaces should be back, and Arc saves them to your database.",
                 primary: "Open Arc and Finish", action: { flow.openArcNow(); flow.choose(.go) })
@@ -229,7 +249,8 @@ struct FinishedView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("All set").font(.largeTitle.bold())
-            Text("Arc is connected to your own project \(flow.projectID). Lifeboat has signed out of Google.")
+            Text("Arc is connected to your own project \(flow.projectID).")
+            SignOutNote(flow: flow)
             Text("In Arc, sign in with \(flow.accountEmail) and the password you chose.")
             Text("Never accept an Arc update: it would replace this copy. Arc's automatic updates are off.")
                 .foregroundStyle(.secondary)
@@ -255,7 +276,7 @@ struct EndView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(title).font(.largeTitle.bold())
             Text(message).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            Text("Lifeboat has signed out of Google.").foregroundStyle(.secondary)
+            SignOutNote(flow: flow)
             if !flow.backupPath.isEmpty {
                 Text("Your backup: \(flow.backupPath)").font(.callout).textSelection(.enabled)
             }
@@ -264,6 +285,24 @@ struct EndView: View {
                 Button("Show Log") { NSWorkspace.shared.activateFileViewerSelecting([flow.log.file]) }
                 Spacer()
                 Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut(.defaultAction)
+            }
+        }
+    }
+}
+
+/// What happened with the Google sign-out, and any notes from the steps.
+struct SignOutNote: View {
+    @ObservedObject var flow: SetupFlow
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let r = flow.signOutReport {
+                Text(flow.signOutMessage).foregroundStyle(r.clean ? Color.secondary : Color.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !r.clean { Button("Open Google Account Permissions") { flow.openRevokePage() } }
+            }
+            ForEach(flow.notes, id: \.self) { n in
+                Text(n).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

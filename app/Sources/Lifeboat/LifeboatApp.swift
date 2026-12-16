@@ -5,40 +5,82 @@ import SwiftUI
 @main
 struct LifeboatApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
-    @StateObject private var holder = FlowHolder()
+    @ObservedObject private var holder = FlowHolder.shared
 
     var body: some Scene {
         Window("Lifeboat", id: "main") {
             RootView(holder: holder)
-                .frame(width: 600, height: 560)
+                .frame(width: 600, height: 580)
+                .background(WindowCloseGuard())
         }
         .windowResizability(.contentSize)
     }
 }
 
+/// Quitting (Cmd-Q, the menu, closing the window, logging out) always goes
+/// through applicationShouldTerminate, which stops the run safely and signs
+/// out before the app ends.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-    /// macOS saves window positions in the app's preferences, in the real
-    /// ~/Library/Preferences whatever HOME says. Test runs must leave nothing
-    /// there, so in scratch mode windows do not save their frame.
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        guard ProcessInfo.processInfo.environment["LIFEBOAT_SCRATCH_ROOT"] != nil else { return }
-        let forget: (NSWindow) -> Void = { $0.setFrameAutosaveName(""); $0.isRestorable = false }
-        NSApp.windows.forEach(forget)
-        NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { n in
-            if let w = n.object as? NSWindow { forget(w) }
+    @MainActor
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let flow = FlowHolder.shared.flow, !FlowHolder.quitting else { return .terminateNow }
+        let autopilot = flow.env.autopilot != nil
+        switch flow.quitPolicy {
+        case .idle:
+            return .terminateNow
+        case .critical:
+            if !autopilot {
+                let a = NSAlert()
+                a.messageText = "Lifeboat is replacing Arc right now"
+                a.informativeText = "Quitting now could leave Arc half replaced. Lifeboat will let you quit as soon as this step is done."
+                a.addButton(withTitle: "OK")
+                a.runModal()
+            }
+            return .terminateCancel
+        case .running:
+            if !autopilot {
+                let a = NSAlert()
+                a.messageText = "Stop Lifeboat and quit?"
+                a.informativeText = "Lifeboat stops what it is doing, signs out of Google, and then quits. Nothing that is done is undone."
+                a.addButton(withTitle: "Stop and Quit")
+                a.addButton(withTitle: "Keep Going")
+                if a.runModal() != .alertFirstButtonReturn { return .terminateCancel }
+            }
+            FlowHolder.quitting = true
+            Task { @MainActor in
+                await flow.stopForQuit()
+                if autopilot { flow.writeAutopilotResult() }
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
         }
+    }
+
+    /// Last resort: if a sign-in is somehow still stored, remove it from this
+    /// Mac before the app ends (the next start also checks).
+    @MainActor
+    func applicationWillTerminate(_ notification: Notification) {
+        guard let flow = FlowHolder.shared.flow else { return }
+        if flow.firebase.hasStoredSignIn {
+            flow.log.write("Quitting with a stored sign-in: removing it from this Mac")
+            flow.firebase.forgetStoredSignInNow()
+        }
+        flow.log.flush()
     }
 }
 
 /// Builds the flow once, or holds the reason it refused to start.
 @MainActor
 final class FlowHolder: ObservableObject {
+    static let shared = FlowHolder()
+    /// A quit is under way (it ends the app itself once the run has stopped).
+    static var quitting = false
     let flow: SetupFlow?
     let problem: String?
 
-    init() {
+    private init() {
         let bundled = Bundle.main.url(forResource: "lifeboat", withExtension: nil)
         do {
             let env = try AppEnvironment.load(bundledScript: bundled)
@@ -55,7 +97,15 @@ final class FlowHolder: ObservableObject {
             if env.autopilot != nil {
                 flow.onFinish = { _ in
                     flow.writeAutopilotResult()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+                    if !FlowHolder.quitting {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { NSApp.terminate(nil) }
+                    }
+                }
+                flow.autopilotQuit = { how in
+                    // Like a click or Cmd-Q: from the run loop, not from inside a queued task.
+                    RunLoop.main.perform(inModes: [.common]) {
+                        if how == "close" { NSApp.windows.first { $0.isVisible }?.performClose(nil) } else { NSApp.terminate(nil) }
+                    }
                 }
             }
             self.flow = flow
@@ -68,6 +118,51 @@ final class FlowHolder: ObservableObject {
                 FileHandle.standardError.write(Data("\(error)\n".utf8))
                 DispatchQueue.main.async { exit(3) }
             }
+        }
+    }
+}
+
+/// Closing the window means quitting: the close is turned into a quit request,
+/// which asks to confirm while a step is running and cleans up before the app
+/// ends. The window's own delegate keeps everything else.
+struct WindowCloseGuard: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let v = GuardView()
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class GuardView: NSView {
+        private var proxy: CloseProxy?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let w = window, !(w.delegate is CloseProxy) else { return }
+            let p = CloseProxy(original: w.delegate)
+            proxy = p
+            w.delegate = p
+            if ProcessInfo.processInfo.environment["LIFEBOAT_SCRATCH_ROOT"] != nil {
+                w.setFrameAutosaveName("")
+                w.isRestorable = false
+            }
+        }
+    }
+
+    final class CloseProxy: NSObject, NSWindowDelegate {
+        weak var original: NSWindowDelegate?
+        init(original: NSWindowDelegate?) { self.original = original }
+
+        func windowShouldClose(_ sender: NSWindow) -> Bool {
+            // Quits only if applicationShouldTerminate agrees. Asked from the run
+            // loop, so the run can still be stopped while the quit waits.
+            RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
+            return false
+        }
+        override func responds(to aSelector: Selector!) -> Bool {
+            super.responds(to: aSelector) || (original?.responds(to: aSelector) ?? false)
+        }
+        override func forwardingTarget(for aSelector: Selector!) -> Any? {
+            if original?.responds(to: aSelector) == true { return original }
+            return super.forwardingTarget(for: aSelector)
         }
     }
 }
