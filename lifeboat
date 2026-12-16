@@ -7,7 +7,7 @@
 # Run it with:  bash lifeboat <command>
 set -euo pipefail
 
-VERSION="0.3.0"
+VERSION="0.4.0"
 
 # --- Settings -----------------------------------------------------------------
 # The LIFEBOAT_* overrides exist for testing on scratch copies (see tests/).
@@ -19,6 +19,7 @@ ARC_PROCESS="${LIFEBOAT_PROCESS:-Arc}"
 ARC_RELEASE_ZIP="${LIFEBOAT_RELEASE_ZIP:-}"   # a local copy of the release zip
 ARC_UPDATE_HOST="${LIFEBOAT_UPDATE_HOST:-releases.arc.net}"
 TRASH_DIR="${LIFEBOAT_TRASH_DIR:-}"           # tests: move here instead of the Trash
+EVENTS="${LIFEBOAT_EVENTS:-0}"                # 1: also print "@lifeboat" lines for the Lifeboat app
 
 ARC_BUNDLE_ID="company.thebrowser.Browser"
 ARC_TEAM_ID="S6N382Y83G"   # The Browser Company's Apple developer team
@@ -41,11 +42,14 @@ if [[ -t 1 ]]; then
 else
   B=""; R=""; G=""; Y=""; N=""
 fi
+# event <kind> <text>: one machine-readable line on stdout, only when EVENTS=1.
+# Kinds: step, ok, warn, error (free text) and result, status (key=value).
+event() { if [[ "$EVENTS" == 1 ]]; then printf '@lifeboat %s\n' "$*"; fi; return 0; }
 say()   { printf '%s\n' "$*"; }
-title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; }
-ok()    { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
-warn()  { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
-die()   { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; event step "$*"; }
+ok()    { printf '%s✔%s %s\n' "$G" "$N" "$*"; event ok "$*"; }
+warn()  { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; event warn "$*"; }
+die()   { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; event error "$*"; exit 1; }
 
 plist_get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
 
@@ -270,6 +274,9 @@ cmd_backup() {
   BACKUP_STAGING=""
   trap - EXIT INT TERM
   ok "Backup complete: $dest"
+  event result backup_path=$dest
+  event result backup_spaces=$1
+  event result backup_items=$2
 
   title "Optional: a separate copy of your passwords"
   cat <<EOF
@@ -582,6 +589,7 @@ cmd_install() {
   fi
   INSTALL_DONE=1
   ok "Installed $ARC_APP (Arc $ARC_RELEASE_VERSION, project $pid)"
+  event result installed_project=$pid
   if [[ -n "$INSTALL_PREV" ]] && to_trash "$INSTALL_PREV"; then
     INSTALL_PREV=""
     ok "Moved the previous Arc to the Trash (your backup keeps a copy)"
@@ -623,12 +631,6 @@ EOF
 RESTORE_YES=0
 RESTORE_TMP=""
 confirm_restore() {
-  # Test-only: a script that runs in place of the prompt (tests/run.sh uses it
-  # to change the live sidebar while "the user" is confirming).
-  if [[ -n "${LIFEBOAT_TEST_CONFIRM_HOOK:-}" ]]; then
-    bash "$LIFEBOAT_TEST_CONFIRM_HOOK" "$ARC_DATA/StorableSidebar.json"
-    return 0
-  fi
   [[ "$RESTORE_YES" == 1 ]] && return 0
   [[ -t 0 ]] || die "Needs confirmation. Run it in Terminal, or add --yes."
   local answer
@@ -715,6 +717,9 @@ cmd_restore_sidebar() {
   [[ "$1" == "$spaces" && "$2" == "$items" ]] \
     || die "The restored sidebar does not match. Your previous one is kept as $(basename "${keep:-none}")."
   ok "Restored on this Mac: $1 spaces, $2 items"
+  event result restored_spaces=$1
+  event result restored_items=$2
+  event result kept=${keep:-}
 
   title "Before you open Arc: the copy in your database"
   cat <<'EOF'
@@ -816,12 +821,42 @@ cmd_status() {
     case "$v" in 0) v="off" ;; 1) v="ON" ;; esac
     printf 'Update %-30s %s\n' "$k:" "$v"
   done
-  say "Update server:    $(describe_probe "$(probe_update_host)")"
+  # The app does not need the probe (up to 10 seconds).
+  [[ "$EVENTS" == 1 ]] || say "Update server:    $(describe_probe "$(probe_update_host)")"
   local last n
   last="$(latest_backup)"
   say "Latest backup:    ${last:-none complete} (checked again before use)"
   n="$(leftovers | grep -c . || true)"
   [[ "$n" == 0 ]] || say "Leftovers:        $n folder(s) from unfinished runs; see 'bash lifeboat cleanup'"
+  [[ "$EVENTS" == 1 ]] && status_events "$last"
+  return 0
+}
+
+# For the Lifeboat app: the same facts as key=value lines, plus whether the
+# installed app is the original and what the current sidebar holds.
+status_events() {
+  local last="$1" s
+  if [[ -d "$ARC_APP" ]]; then
+    event status arc_installed=1
+    event status arc_version="$(plist_get "$ARC_APP/Contents/Info.plist" CFBundleShortVersionString)"
+    event status arc_project="$(plist_get "$ARC_APP/$CONFIG_IN_APP" PROJECT_ID)"
+    if genuine_signature "$ARC_APP"; then event status arc_original=1; else event status arc_original=0; fi
+  else
+    event status arc_installed=0
+  fi
+  event status arc_running="$(arc_state)"
+  if [[ -d "$ARC_DATA" ]]; then event status arc_data=1; else event status arc_data=0; fi
+  if s="$(sidebar_js check "$ARC_DATA/StorableSidebar.json" 2>/dev/null)"; then
+    set -- $s
+    event status sidebar_spaces="$1"
+    event status sidebar_items="$2"
+  fi
+  event status latest_backup="$last"
+  if [[ -n "$last" ]] && s="$(validate_backup "$last" 2>/dev/null)"; then
+    set -- $s
+    event status backup_spaces="$1"
+    event status backup_items="$2"
+  fi
 }
 
 # --- help -------------------------------------------------------------------------------------

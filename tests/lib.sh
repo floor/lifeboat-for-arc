@@ -66,7 +66,6 @@ t_guard_env() {
   [[ "${LIFEBOAT_PREFS_DOMAIN:-}" == /* ]] || t_fatal "LIFEBOAT_PREFS_DOMAIN is not a scratch path"
   inside_T "$LIFEBOAT_PREFS_DOMAIN.plist"
   case "${LIFEBOAT_PROCESS:-}" in LbFake* | '[') ;; *) t_fatal "LIFEBOAT_PROCESS is not the fake process" ;; esac
-  if [[ -n "${LIFEBOAT_TEST_CONFIRM_HOOK:-}" ]]; then inside_T "$LIFEBOAT_TEST_CONFIRM_HOOK"; fi
 }
 
 # Allocate T and point every setting into it.
@@ -81,9 +80,9 @@ t_setup_scratch() {
   export LIFEBOAT_PREFS_DOMAIN="$T/prefs/lifeboat-test"   # an absolute path: a plist in the scratch folder
   export LIFEBOAT_PROCESS="LbFake$$"                     # stays under 16 characters
   export LIFEBOAT_TRASH_DIR="$T/trash"
-  unset LIFEBOAT_TEST_CONFIRM_HOOK
+  unset LIFEBOAT_EVENTS
   g_mkdir "$HOME" "$TMPDIR" "$T/prefs" "$T/Applications" "$T/bin" "$T/trash" \
-          "$T/fixture" "$T/aside" "$T/logs" "$T/hooks"
+          "$T/fixture" "$T/aside" "$T/logs"
   t_guard_env
 }
 

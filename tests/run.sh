@@ -32,7 +32,7 @@ LIB="$HERE/lib.sh"
 CHILD="$HERE/guard-child.sh"
 [[ -f "$LB" && -f "$LIB" && -f "$CHILD" ]] || { echo "STOPPED: lifeboat or test files missing." >&2; exit 3; }
 source "$LIB"
-unset T LIFEBOAT_TEST_CONFIRM_HOOK
+unset T LIFEBOAT_EVENTS
 PASS=0
 FAIL=0
 
@@ -308,42 +308,39 @@ kill "$(cat "$T/fake.pid")" 2>/dev/null || true; sleep 0.2
 check "Arc opened before the final rename: refuses" has "$T/logs/11b" "Arc is running"
 check "Arc opened before the final rename: sidebar unchanged" same "$LIVE" "$T/aside/empty.keep"
 
-# Confirmation hooks: "the user" (Arc, really) changes the live sidebar while the
-# prompt is up, and Arc is closed again by the time they confirm.
+# The prompt is replaced (in a separate bash, as for 11b) by a step in which "the
+# user" (Arc, really) changes the live sidebar, and Arc is closed again by the
+# time they confirm.
 make_sidebar "$T/aside/edited.json" 2 5
-g_write "$T/hooks/change.sh" <<EOF
-case "\$1" in "$T"/*) ;; *) exit 1 ;; esac
-cp "$T/aside/edited.json" "\$1"
-EOF
-g_write "$T/hooks/remove.sh" <<EOF
-case "\$1" in "$T"/*) ;; *) exit 1 ;; esac
-mv "\$1" "$T/aside/removed.json"
-EOF
-g_write "$T/hooks/create.sh" <<EOF
-case "\$1" in "$T"/*) ;; *) exit 1 ;; esac
-cp "$T/aside/edited.json" "\$1"
-EOF
-LIFEBOAT_TEST_CONFIRM_HOOK="$T/hooks/change.sh" run_lb 11d restore-sidebar
+run_sourced 11d '
+  confirm_restore() { g_write "$ARC_DATA/StorableSidebar.json" < "$T/aside/edited.json"; }
+  cmd_restore_sidebar'
 check "sidebar changed during the prompt: refuses" has "$T/logs/11d" "changed while you were confirming"
 check "sidebar changed during the prompt: the new bytes are kept" same "$LIVE" "$T/aside/edited.json"
 check "sidebar changed during the prompt: no staged file left" nothing_matches "$LIFEBOAT_DATA"/.StorableSidebar.json.lifeboat-*
-LIFEBOAT_TEST_CONFIRM_HOOK="$T/hooks/remove.sh" run_lb 11e restore-sidebar
+run_sourced 11e '
+  confirm_restore() { g_mv "$ARC_DATA/StorableSidebar.json" "$T/aside/removed.json"; }
+  cmd_restore_sidebar'
 check "sidebar removed during the prompt: refuses" has "$T/logs/11e" "changed while you were confirming"
 check "sidebar removed during the prompt: nothing put in its place" nothing_matches "$LIVE"
-LIFEBOAT_TEST_CONFIRM_HOOK="$T/hooks/create.sh" run_lb 11f restore-sidebar
+run_sourced 11f '
+  confirm_restore() { g_cp "$T/aside/edited.json" "$ARC_DATA/StorableSidebar.json"; }
+  cmd_restore_sidebar'
 check "sidebar appeared during the prompt: refuses" has "$T/logs/11f" "appeared while you were confirming"
 check "sidebar appeared during the prompt: the new bytes are kept" same "$LIVE" "$T/aside/edited.json"
 KEEPS="$(ls "$LIFEBOAT_DATA" | grep -c '^StorableSidebar\.json\.before-lifeboat-' || true)"
 check "safety copies have unique names (one per run that had a sidebar)" [ "$KEEPS" = 4 ]
 
 g_cp "$T/aside/empty.keep" "$LIVE"
-run_lb 11c restore-sidebar --yes
+LIFEBOAT_EVENTS=1 run_lb 11c restore-sidebar --yes
 check "restore --yes: restored 3 spaces, 12 items" has "$T/logs/11c" "Restored on this Mac: 3 spaces, 12 items"
 check "restore: sync memory reset" [ "$(sidebar_check "$LIVE")" = "3 12 reset" ]
 KEEP_NAME="$(sed -n 's/.*Current sidebar kept as: //p' "$T/logs/11c" | tail -1)"
 check "restore: previous sidebar kept" same "$LIFEBOAT_DATA/${KEEP_NAME:-none}" "$T/aside/empty.keep"
 check "restore: remote step comes after the local restore" bash -c "awk '/Restored on this Mac/{r=NR} /Before you open Arc/{b=NR} END{exit !(r && b && r < b)}' '$T/logs/11c'"
 check "restore: no staged file left" nothing_matches "$LIFEBOAT_DATA"/.StorableSidebar.json.lifeboat-*
+check "restore events: result lines for the app" bash -c 'grep -qx "@lifeboat result restored_spaces=3" "$1" && grep -qx "@lifeboat result restored_items=12" "$1" && grep -q "^@lifeboat result kept=/" "$1"' _ "$T/logs/11c"
+check "no event lines without LIFEBOAT_EVENTS" lacks "$T/logs/8" "@lifeboat"
 
 # --- 12. Rules, cleanup, probe ------------------------------------------------------------------------------------
 run_lb 12a rules 'abc"; allow';                    check "rules: rejects a bad UID" has "$T/logs/12a" "doesn't look like"
@@ -357,6 +354,9 @@ run_lb 12c cleanup;                                check "cleanup lists a leftov
 check "cleanup deletes nothing" test -d "$HOME/.arc-lifeboat-backup.leftover"
 LIFEBOAT_UPDATE_HOST=nothing.invalid run_lb 12d lock-updates
 check "probe: unresolvable host reported as unknown" has "$T/logs/12d" "name lookup failed"
+LIFEBOAT_EVENTS=1 run_lb 12f status
+check "status events: installed, not the original, closed" bash -c 'grep -qx "@lifeboat status arc_installed=1" "$1" && grep -qx "@lifeboat status arc_original=0" "$1" && grep -qx "@lifeboat status arc_running=closed" "$1"' _ "$T/logs/12f"
+check "status events: sidebar and backup counts" bash -c 'grep -qx "@lifeboat status sidebar_spaces=3" "$1" && grep -qx "@lifeboat status backup_spaces=3" "$1" && grep -qx "@lifeboat status backup_items=12" "$1"' _ "$T/logs/12f"
 
 # --- Done -----------------------------------------------------------------------------------------------------------
 echo
