@@ -137,7 +137,23 @@ public final class SetupFlow: ObservableObject {
     /// Before Start is offered: a reminder left by an earlier run is shown,
     /// a Google sign-in left by an earlier run (for example a crash) is signed
     /// out, and everything the Firebase tool keeps on this Mac is removed.
+    /// Runs once, in its own task: closing the window cannot cut it short, and
+    /// quitting waits for its warning and reminder (see stopForQuit).
     public func startUp() async {
+        if let t = startupTask { return await t.value }
+        startupPending = true
+        let t = Task { @MainActor in
+            await self.runStartUp()
+            self.startupPending = false
+        }
+        startupTask = t
+        await t.value
+    }
+
+    private var startupTask: Task<Void, Never>?
+    private var startupPending = false
+
+    private func runStartUp() async {
         shownReminder = readReminder()
         reminder = shownReminder.joined(separator: SetupFlow.entrySeparator)
         if firebase.hasStoredSignIn {
@@ -240,7 +256,7 @@ public final class SetupFlow: ObservableObject {
     }
 
     public var quitPolicy: QuitPolicy {
-        if cleanupTask != nil { return .running }
+        if cleanupTask != nil || startupPending { return .running }
         if ended || runTask == nil { return .idle }
         return cancelAllowed ? .running : .critical
     }
@@ -255,6 +271,10 @@ public final class SetupFlow: ObservableObject {
             await runTask?.value
         }
         if let t = cleanupTask { _ = await t.value }
+        // The startup sign-out's warning and reminder are published before
+        // quitting goes on. Bounded: after its cleanup (which the logout
+        // deadline bounds), startup does not wait on anything.
+        if let t = startupTask { await t.value }
     }
 
     /// Something the user still has to do, for the quit dialog.

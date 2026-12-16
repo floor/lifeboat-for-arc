@@ -172,3 +172,38 @@ extension FlowTests {
         XCTAssertFalse(c.contains("A full copy"))
     }
 }
+
+@MainActor
+extension FlowTests {
+    /// Round-5 repro: quitting while a slow startup sign-out fails returned
+    /// before startup published its warning and saved the reminder.
+    func testQuitDuringASlowFailedStartupSignOutKeepsTheWarning() async throws {
+        let (flow, _, _) = try makeFlow(mode: "normal,stale,logout-fails,slow-logout")
+        let startup = Task { await flow.startUp() }
+        for _ in 0..<500 where flow.quitPolicy != .running { await Task.yield() }
+        XCTAssertEqual(flow.quitPolicy, .running, "quitting during startup goes through stopForQuit")
+        await flow.stopForQuit()
+        XCTAssertTrue(flow.unresolved?.contains("myaccount.google.com/permissions") == true, "the quit warning has it")
+        XCTAssertTrue(reminderText(flow).contains("myaccount.google.com/permissions"), "the reminder is saved")
+        await startup.value
+    }
+}
+
+@MainActor
+extension FlowTests {
+    /// The same quit race with a reminder that cannot be saved: the quit
+    /// warning carries both the account guidance and the save failure.
+    func testQuitDuringASlowFailedStartupSignOutWithAnUnwritableReminder() async throws {
+        let (flow, _, _) = try makeFlow(mode: "normal,stale,logout-fails,slow-logout")
+        try FileManager.default.createDirectory(at: flow.env.supportDir.appendingPathComponent("reminder.txt"),
+                                                withIntermediateDirectories: true)
+        let startup = Task { await flow.startUp() }
+        for _ in 0..<500 where flow.quitPolicy != .running { await Task.yield() }
+        XCTAssertEqual(flow.quitPolicy, .running)
+        await flow.stopForQuit()
+        let u = try XCTUnwrap(flow.unresolved, "the quit warning has something to show")
+        XCTAssertTrue(u.contains("myaccount.google.com/permissions"))
+        XCTAssertTrue(u.contains("could not save this for the next time"))
+        await startup.value
+    }
+}
