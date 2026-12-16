@@ -1,6 +1,8 @@
-# Never commit personal Firebase configs, backups or exported passwords.
-GoogleService-Info.plist
+# Never commit personal Firebase configs, rules with a UID, backups or exported passwords.
+GoogleService-Info*.plist
+*.rules
 *.csv
 Arc-Lifeboat-Backup-*/
+.arc-lifeboat-backup.*/
 *.zip
 .DS_Store
