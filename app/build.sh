@@ -50,6 +50,12 @@ if [[ -e "$APP" ]]; then rm -rf -- "$APP"; fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Lifeboat"
 cp "$SCRIPT" "$APP/Contents/Resources/lifeboat"
+
+# The icon is drawn by a script (no image files in the repo).
+ICONTMP="$(mktemp -d "${TMPDIR:-/tmp}/lifeboat-icon.XXXXXX")"
+swift "$HERE/Icon/make-icon.swift" "$ICONTMP/AppIcon.iconset" >/dev/null
+iconutil -c icns "$ICONTMP/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+case "$ICONTMP" in */lifeboat-icon.*) rm -rf -- "$ICONTMP" ;; esac
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 cat > "$APP/Contents/Info.plist" <<EOF
@@ -59,6 +65,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <dict>
 	<key>CFBundleDevelopmentRegion</key><string>en</string>
 	<key>CFBundleExecutable</key><string>Lifeboat</string>
+	<key>CFBundleIconFile</key><string>AppIcon</string>
 	<key>CFBundleIdentifier</key><string>io.floor.lifeboat-for-arc</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>Lifeboat</string>
