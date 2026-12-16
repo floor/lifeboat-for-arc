@@ -7,11 +7,11 @@
 # Run it with:  bash lifeboat <command>
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 
 # --- Settings -----------------------------------------------------------------
-# The LIFEBOAT_* overrides exist for testing on scratch copies. Normal use
-# needs none of them.
+# The LIFEBOAT_* overrides exist for testing on scratch copies (see tests/).
+# Normal use needs none of them.
 ARC_APP="${LIFEBOAT_APP:-/Applications/Arc.app}"
 ARC_DATA="${LIFEBOAT_DATA:-$HOME/Library/Application Support/Arc}"
 ARC_PREFS_DOMAIN="${LIFEBOAT_PREFS_DOMAIN:-company.thebrowser.Browser}"
@@ -30,8 +30,10 @@ SPARKLE_CACHE="$HOME/Library/Caches/$ARC_PREFS_DOMAIN/org.sparkle-project.Sparkl
 PREFS_FILE="$HOME/Library/Preferences/$ARC_PREFS_DOMAIN.plist"
 BACKUP_PREFIX="$HOME/Arc-Lifeboat-Backup-"
 BACKUP_MARKER="LIFEBOAT-BACKUP-COMPLETE"
-SETUP_RULES_FILE="$HOME/Arc-Lifeboat-firestore.setup.rules"
-FINAL_RULES_FILE="$HOME/Arc-Lifeboat-firestore.final.rules"
+BACKUP_STAGING_PREFIX="$HOME/.arc-lifeboat-backup."
+RULES_FILE="$HOME/Arc-Lifeboat-firestore.rules"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
 
 # --- Output helpers -----------------------------------------------------------
 if [[ -t 1 ]]; then
@@ -42,7 +44,7 @@ fi
 say()   { printf '%s\n' "$*"; }
 title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; }
 ok()    { printf '%s✔%s %s\n' "$G" "$N" "$*"; }
-warn()  { printf '%s!%s %s\n' "$Y" "$N" "$*"; }
+warn()  { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; }
 die()   { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
 
 plist_get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
@@ -72,9 +74,8 @@ to_trash() {
   local p="$1"
   [[ -e "$p" || -L "$p" ]] || return 0
   if [[ -n "$TRASH_DIR" ]]; then
-    mkdir -p "$TRASH_DIR"
-    mv "$p" "$TRASH_DIR/$(basename "$p").$(date +%s).$$"
-    return 0
+    mkdir -p "$TRASH_DIR" && mv "$p" "$TRASH_DIR/$(basename "$p").$(date +%s).$$"
+    return
   fi
   osascript - "$p" >/dev/null <<'OSA'
 on run argv
@@ -142,10 +143,16 @@ function run(argv) {
 }'
 sidebar_js() { osascript -l JavaScript -e "$SIDEBAR_JS" "$@"; }
 
+genuine_signature() {
+  codesign --verify --deep \
+    -R="anchor apple generic and certificate leaf[subject.OU] = \"$ARC_TEAM_ID\"" \
+    "$1" 2>/dev/null
+}
+
 # --- Backups ----------------------------------------------------------------------
-# A backup counts only when its completion marker exists. The marker is
-# written last, inside a private staging folder, which then gets its final
-# name in one rename.
+# A backup is written in a private staging folder; its completion marker is
+# written last; then the folder gets its final name in one rename. Before it is
+# relied on, it is checked again: marker, app signature, profile, sidebar.
 latest_backup() {
   local d last=""
   for d in "$BACKUP_PREFIX"*; do
@@ -153,11 +160,37 @@ latest_backup() {
   done
   printf '%s' "$last"
 }
-
-genuine_signature() {
-  codesign --verify --deep \
-    -R="anchor apple generic and certificate leaf[subject.OU] = \"$ARC_TEAM_ID\"" \
-    "$1" 2>/dev/null
+backup_app() {
+  local a
+  for a in "$1"/Arc-*.app; do
+    [[ -d "$a" ]] && { printf '%s' "$a"; return 0; }
+  done
+  return 1
+}
+# Prints "<spaces> <items>" when the backup checks out.
+validate_backup() {
+  local d="$1" app counts
+  [[ -f "$d/$BACKUP_MARKER" ]] || { warn "No completion marker in $d"; return 1; }
+  app="$(backup_app "$d")" || { warn "No Arc app in $d"; return 1; }
+  genuine_signature "$app" || { warn "The app in $d no longer verifies"; return 1; }
+  [[ -d "$d/Arc/User Data" ]] || { warn "No 'User Data' folder in $d"; return 1; }
+  counts="$(sidebar_js check "$d/Arc/StorableSidebar.json" 2>/dev/null)" \
+    || { warn "The sidebar in $d is missing or unreadable"; return 1; }
+  set -- $counts
+  printf '%s %s' "$1" "$2"
+}
+# Sets CHECKED_BACKUP to a backup that checks out now, or stops.
+CHECKED_BACKUP=""
+require_checked_backup() {
+  local d="${1:-}" counts
+  [[ -n "$d" ]] || d="$(latest_backup)"
+  [[ -n "$d" ]] || die "No complete backup found. Run 'bash lifeboat backup' first (with Arc closed)."
+  title "Checking the backup again before relying on it"
+  counts="$(validate_backup "$d")" \
+    || die "The backup $d no longer checks out. Run 'bash lifeboat backup' again (with Arc closed)."
+  set -- $counts
+  ok "Backup checks out: $d ($1 spaces, $2 items)"
+  CHECKED_BACKUP="$d"
 }
 
 BACKUP_STAGING=""
@@ -186,14 +219,16 @@ cmd_backup() {
   [[ ! -e "$dest" ]] || die "$dest already exists. Wait a second and run again."
 
   # Private (mode 700) staging folder, outside the backup name pattern.
-  BACKUP_STAGING="$(mktemp -d "$HOME/.arc-lifeboat-backup.XXXXXX")"
   trap 'discard_backup_staging' EXIT
   trap 'exit 130' INT TERM
+  BACKUP_STAGING="$(mktemp -d "${BACKUP_STAGING_PREFIX}XXXXXX")"
 
   local before
   before="$(stat -f '%m %z' "$ARC_DATA/StorableSidebar.json")"
 
   title "Backing up Arc (this can take a few minutes)"
+  say "Don't open Arc until this finishes."
+  require_closed
   ditto "$ARC_DATA" "$BACKUP_STAGING/Arc"
   ok "Arc data (spaces, pinned tabs, history, saved logins)"
   local v
@@ -205,7 +240,9 @@ cmd_backup() {
     ok "Arc settings"
   fi
 
-  # Arc must not have run while we copied.
+  # Arc must not have run while we copied. This catches Arc still running
+  # and changes to the sidebar file. It cannot catch Arc being opened and
+  # quit again during the copy if that changed only other profile data.
   case "$(arc_state)" in
     closed) ;;
     running) die "Arc was opened during the backup, so the copy may be inconsistent. Quit Arc and run again." ;;
@@ -249,26 +286,12 @@ EOF
 }
 
 # --- firebase-guide and rules --------------------------------------------------------
-setup_rules() {
-  cat <<'EOF'
-rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    // SETUP ONLY: any signed-in account. Replace with the final rules
-    // as soon as your own account exists.
-    match /{document=**} {
-      allow read, write: if request.auth != null;
-    }
-  }
-}
-EOF
-}
 final_rules() {
   cat <<EOF
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // FINAL: only your own account.
+    // Only your own account can read or write.
     match /{document=**} {
       allow read, write: if request.auth != null && request.auth.uid == "$1";
     }
@@ -282,20 +305,20 @@ cmd_rules() {
   [[ -n "$uid" ]] || die "Usage: bash lifeboat rules <your account's User UID>"
   [[ "$uid" =~ ^[A-Za-z0-9]{20,128}$ ]] \
     || die "That doesn't look like a Firebase User UID (letters and digits, copied from Authentication -> Users)."
-  final_rules "$uid" > "$FINAL_RULES_FILE"
-  title "Your final rules (also saved to $FINAL_RULES_FILE)"
+  final_rules "$uid" > "$RULES_FILE"
+  title "Your database rules (also saved to $RULES_FILE)"
   final_rules "$uid"
   say ""
   say "Paste them into Firestore -> Rules, replacing everything, and click Publish."
 }
 
 cmd_firebase_guide() {
-  setup_rules > "$SETUP_RULES_FILE"
-  final_rules "PASTE-YOUR-USER-UID-HERE" > "$FINAL_RULES_FILE"
   title "Create your own Firebase project (free 'Spark' plan, about 10 minutes)"
   cat <<EOF
 Use your personal Google account. Everything below happens at
 https://console.firebase.google.com/
+Your account is created here, by you, BEFORE Arc ever talks to the project,
+and the database only ever lets that one account in.
 
 1. Create the project
    - "Create a project". Name it, for example, "Arc Browser".
@@ -307,40 +330,103 @@ https://console.firebase.google.com/
    - Bundle ID, exactly:  $ARC_BUNDLE_ID
    - Register, then DOWNLOAD "GoogleService-Info.plist". Skip the other steps.
 
-3. Create the database
-   - Databases & Storage -> Firestore -> "Create database".
-   - Standard edition, a location near you, "Start in production mode".
-   - Rules tab: replace everything with the SETUP rules below, then Publish.
-
-$(setup_rules)
-
-     (Saved to: $SETUP_RULES_FILE)
-     These rules are for setup only: they let ANY signed-in account in.
-     Never use "allow read, write: if true".
-
-4. Switch on sign-in
+3. Switch on sign-in, with sign-ups OFF
    - Security -> Authentication -> "Get started" -> "Email/Password",
      enable the first toggle only, Save.
+   - Authentication -> Settings -> User actions -> untick
+     "Enable create (sign-up)", Save. Nobody can create an account from Arc.
 
-5. Right after you create your Arc account ('bash lifeboat install' tells you when):
-   a. Authentication -> Settings -> User actions -> untick "Enable create (sign-up)", Save.
-   b. Authentication -> Users: check there is EXACTLY ONE account, and that it is
-      yours. If there is any other, delete it.
-   c. Copy your account's "User UID" and run:  bash lifeboat rules <User UID>
-   d. Paste the printed FINAL rules into Firestore -> Rules and Publish.
-      From then on only your account can read or write.
-      (Template with a placeholder: $FINAL_RULES_FILE)
+4. Create your one account
+   - Authentication -> Users -> "Add user": your email and a NEW password
+     (not your Google password). Keep it in your password manager.
+   - Copy the new account's "User UID".
+
+5. Create the database, locked to that account from the start
+   - Databases & Storage -> Firestore -> "Create database".
+   - Standard edition, a location near you, "Start in production mode".
+   - Run:  bash lifeboat rules <User UID>
+     and paste the printed rules into the Rules tab, replacing everything. Publish.
+     Never use "allow read, write: if true".
 
 Then run:  bash lifeboat install ~/Downloads/GoogleService-Info.plist
+In Arc you will choose "Sign in" (not "Create account") with that email and password.
+
+Status of this flow: signing in with an account created in the console is the
+intended path. We are verifying it on a disposable project; until then it is
+untested.
 EOF
+}
+
+# --- Comparing app bundles ---------------------------------------------------------------
+# Writes <out>.meta (permissions, path, symlink target of every entry) and
+# <out>.hash (SHA-256 of every regular file), without following symlinks.
+# Every step is checked, and the entry counts must match.
+bundle_manifest() {
+  local dir="$1" out="$2" n_list n_meta n_files n_hash
+  ( cd "$dir" && find . -print0 ) > "$out.list" || return 1
+  ( cd "$dir" && xargs -0 stat -f '%Sp %N%SY' ) < "$out.list" > "$out.meta.raw" || return 1
+  ( cd "$dir" && find . -type f -print0 ) > "$out.files" || return 1
+  ( cd "$dir" && xargs -0 shasum -a 256 ) < "$out.files" > "$out.hash.raw" || return 1
+  n_list="$(tr -cd '\000' < "$out.list" | wc -c)"
+  n_meta="$(wc -l < "$out.meta.raw")"
+  n_files="$(tr -cd '\000' < "$out.files" | wc -c)"
+  n_hash="$(wc -l < "$out.hash.raw")"
+  (( n_list > 0 && n_list == n_meta && n_files > 0 && n_files == n_hash )) || return 1
+  LC_ALL=C sort "$out.meta.raw" > "$out.meta" || return 1
+  LC_ALL=C sort -k2 "$out.hash.raw" > "$out.hash" || return 1
+}
+
+# True only when the two bundles differ in exactly one thing: the content of
+# Arc's Firebase config file. Any listing error counts as a difference.
+only_config_changed() {
+  local a="$1" b="$2" w="$3" rc
+  bundle_manifest "$a" "$w/manifest.a" || { warn "Could not list $a completely."; return 1; }
+  bundle_manifest "$b" "$w/manifest.b" || { warn "Could not list $b completely."; return 1; }
+  rc=0
+  diff "$w/manifest.a.meta" "$w/manifest.b.meta" > "$w/meta.diff" || rc=$?
+  if (( rc != 0 )); then
+    (( rc == 1 )) && head -20 "$w/meta.diff" >&2
+    warn "Files, permissions or links differ (or the comparison failed)."
+    return 1
+  fi
+  rc=0
+  diff "$w/manifest.a.hash" "$w/manifest.b.hash" > "$w/hash.diff" || rc=$?
+  (( rc == 1 )) || { warn "Expected exactly the config file to differ (comparison result $rc)."; return 1; }
+  local re="^[<>] [0-9a-f]{64}  \\./Contents/Resources/GoogleService-Info\\.plist\$"
+  if [[ "$(grep -c '^<' "$w/hash.diff")" != 1 \
+     || "$(grep -c '^>' "$w/hash.diff")" != 1 \
+     || "$(grep -cE "$re" "$w/hash.diff")" != 2 ]]; then
+    head -20 "$w/hash.diff" >&2
+    return 1
+  fi
 }
 
 # --- install ----------------------------------------------------------------------
 INSTALL_STAGING=""
 INSTALL_WORK=""
+INSTALL_PREV=""     # set while the previous app sits in staging
+INSTALL_DONE=0
+
+manual_restore_note() {
+  warn "Your previous Arc is kept at: $INSTALL_PREV"
+  if [[ "$INSTALL_DONE" == 1 ]]; then
+    say "  The new Arc is installed. You can move that old copy to the Trash yourself." >&2
+  else
+    say "  To put it back by hand: quit Arc; in Finder use Go -> Go to Folder and open" >&2
+    say "  $(dirname "$INSTALL_PREV")" >&2
+    say "  then move Arc.previous.app to $(dirname "$ARC_APP") and rename it Arc.app" >&2
+    say "  (if an Arc.app is already there, move that one aside first)." >&2
+  fi
+}
+
+# Never trashes a staging folder that still holds the previous app.
 cleanup_install() {
   if [[ -n "$INSTALL_STAGING" && -d "$INSTALL_STAGING" ]]; then
-    to_trash "$INSTALL_STAGING" || true
+    if [[ -n "$INSTALL_PREV" && -e "$INSTALL_PREV" ]]; then
+      manual_restore_note
+    else
+      to_trash "$INSTALL_STAGING" || warn "Could not move $INSTALL_STAGING to the Trash; remove it by hand."
+    fi
   fi
   if [[ -n "$INSTALL_WORK" && -d "$INSTALL_WORK" ]]; then
     to_trash "$INSTALL_WORK" || true
@@ -349,46 +435,58 @@ cleanup_install() {
   INSTALL_WORK=""
 }
 
-# True when the two bundles differ only in Arc's Firebase config file.
-only_config_changed() {
-  local changes
-  changes="$(diff <(bundle_manifest "$1") <(bundle_manifest "$2") | grep '^[<>]' || true)"
-  # Expected: exactly one hash line out and one in, both for the config file.
-  if [[ "$(printf '%s\n' "$changes" | grep -c .)" != 2 ]] \
-     || printf '%s\n' "$changes" | grep -qv "  \./$CONFIG_IN_APP\$"; then
-    printf '%s\n' "$changes" >&2
-    return 1
-  fi
-}
-
-# Every entry of a bundle without following symlinks: permissions, path and
-# symlink target, then a SHA-256 of every regular file.
-bundle_manifest() {
-  ( cd "$1" || exit 1
-    find . -print0 | xargs -0 stat -f '%Sp %N%SY' | LC_ALL=C sort
-    find . -type f -print0 | xargs -0 shasum -a 256 | LC_ALL=C sort -k2 )
-}
-
-# Swap the staged app in, keeping the previous one until the new one is in place.
+# 0: new app in place. 1: nothing changed. 2: new app not in place, previous
+# restored (or there was none). 3: new app not in place, previous NOT restored.
 swap_in_app() {
-  local staged="$1" target="$2" prev="$3" had_prev=0
+  local staged="$1" target="$2" prev="$3"
   if [[ -e "$target" ]]; then
-    mv "$target" "$prev" || die "Could not move the current Arc aside. Nothing was changed."
-    had_prev=1
+    mv "$target" "$prev" || return 1
+    INSTALL_PREV="$prev"
   fi
-  if ! mv "$staged" "$target"; then
-    if [[ "$had_prev" == 1 ]] && mv "$prev" "$target"; then
-      die "Could not put the new Arc in place. Your previous Arc is back where it was."
-    fi
-    INSTALL_STAGING=""   # keep the folder that now holds the previous app
-    die "Could not put the new Arc in place. Your previous Arc is at: $prev"
+  mv "$staged" "$target" && return 0
+  [[ -z "$INSTALL_PREV" ]] && return 2
+  if mv "$prev" "$target"; then
+    INSTALL_PREV=""
+    return 2
   fi
+  return 3
 }
-# Undo a swap: new app back to staging, previous app back in place.
+
+# 0: previous app back in place (or there was none). 1: could not finish.
 roll_back_app() {
-  local target="$1" prev="$2" staged="$3"
-  [[ -e "$target" ]] && mv "$target" "$staged"
-  [[ -e "$prev" ]] && mv "$prev" "$target"
+  local target="$1" aside="$2"
+  [[ "$(arc_state)" == closed ]] || { warn "Arc is running (or could not be checked), so nothing was moved back."; return 1; }
+  if [[ -e "$target" ]]; then
+    mv "$target" "$aside" || return 1
+  fi
+  if [[ -n "$INSTALL_PREV" ]]; then
+    mv "$INSTALL_PREV" "$target" || return 1
+    INSTALL_PREV=""
+  fi
+  return 0
+}
+
+installed_ok() {
+  [[ "$(plist_get "$ARC_APP/$CONFIG_IN_APP" PROJECT_ID)" == "$1" \
+    && "$(plist_get "$ARC_APP/Contents/Info.plist" CFBundleShortVersionString)" == "$ARC_RELEASE_VERSION" \
+    && "$(plist_get "$ARC_APP/Contents/Info.plist" CFBundleVersion)" == "$ARC_RELEASE_BUILD" ]]
+}
+
+write_update_prefs() {
+  defaults write "$ARC_PREFS_DOMAIN" SUEnableAutomaticChecks -bool NO
+  defaults write "$ARC_PREFS_DOMAIN" SUAutomaticallyUpdate -bool NO
+  defaults write "$ARC_PREFS_DOMAIN" shouldAutomaticallyUpdateArc -bool NO
+}
+
+cmd_updates_off() {
+  require_closed
+  write_update_prefs
+  ok "Arc's update checks and installs are off"
+  if [[ -e "$SPARKLE_CACHE" ]]; then
+    require_closed
+    to_trash "$SPARKLE_CACHE"
+    ok "Removed an update Arc had already downloaded"
+  fi
 }
 
 cmd_install() {
@@ -408,14 +506,11 @@ cmd_install() {
   ok "Config for your project: $pid"
 
   if [[ -e "$ARC_APP" || -d "$ARC_DATA" ]]; then
-    local last
-    last="$(latest_backup)"
-    [[ -n "$last" ]] || die "No complete backup found. Run 'bash lifeboat backup' first (with Arc closed)."
-    ok "Complete backup found: $last"
+    require_checked_backup
   fi
 
   local work
-  work="$(mktemp -d "${TMPDIR:-/tmp}/arc-lifeboat.XXXXXX")"
+  work="$(mktemp -d "$TMP_BASE/arc-lifeboat.XXXXXX")"
   INSTALL_WORK="$work"
   trap 'cleanup_install' EXIT
   local zip="$work/arc.zip"
@@ -446,16 +541,15 @@ cmd_install() {
   ok "Genuine Arc $ARC_RELEASE_VERSION ($ARC_RELEASE_BUILD), signed by The Browser Company ($ARC_TEAM_ID)"
 
   title "Preparing your copy beside the installed app"
-  local parent
-  parent="$(dirname "$ARC_APP")"
-  INSTALL_STAGING="$(mktemp -d "$parent/.lifeboat-staging.XXXXXX")"
-  local staged="$INSTALL_STAGING/Arc.app" prev="$INSTALL_STAGING/Arc.previous.app"
+  INSTALL_STAGING="$(mktemp -d "$(dirname "$ARC_APP")/.lifeboat-staging.XXXXXX")"
+  local staged="$INSTALL_STAGING/Arc.app"
+  local prev="$INSTALL_STAGING/Arc.previous.app"
+  local aside="$INSTALL_STAGING/Arc.new-not-used.app"
   ditto "$orig" "$staged"
   # The only change: Arc's Firebase config. Never edit Contents/Info.plist:
   # macOS then refuses to launch the app.
   cp "$cfg" "$staged/$CONFIG_IN_APP"
-
-  only_config_changed "$orig" "$staged" \
+  only_config_changed "$orig" "$staged" "$work" \
     || die "The prepared copy differs from the verified download in more than the config file. Stopping."
   ok "Compared with the verified download: only $CONFIG_IN_APP changed"
   say "  Note: the signature check above covers the download as published. Your"
@@ -464,29 +558,35 @@ cmd_install() {
 
   title "Installing"
   require_closed
-  swap_in_app "$staged" "$ARC_APP" "$prev"
-  if [[ "$(plist_get "$ARC_APP/$CONFIG_IN_APP" PROJECT_ID)" != "$pid" \
-     || "$(plist_get "$ARC_APP/Contents/Info.plist" CFBundleShortVersionString)" != "$ARC_RELEASE_VERSION" ]]; then
-    roll_back_app "$ARC_APP" "$prev" "$staged"
-    die "The installed app did not check out. Your previous Arc is back in place."
+  local rc=0
+  swap_in_app "$staged" "$ARC_APP" "$prev" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) die "Could not move the current Arc aside. Nothing was changed." ;;
+    2) die "Could not put the new Arc in place. Your previous Arc is where it was." ;;
+    *) die "Could not put the new Arc in place, and could not put your previous Arc back." ;;
+  esac
+  if ! installed_ok "$pid"; then
+    if roll_back_app "$ARC_APP" "$aside"; then
+      die "The installed app did not check out. Your previous Arc is back in place."
+    fi
+    die "The installed app did not check out, and putting your previous Arc back did not finish."
   fi
+  INSTALL_DONE=1
   ok "Installed $ARC_APP (Arc $ARC_RELEASE_VERSION, project $pid)"
-  if [[ -e "$prev" ]]; then
-    to_trash "$prev"
+  if [[ -n "$INSTALL_PREV" ]] && to_trash "$INSTALL_PREV"; then
+    INSTALL_PREV=""
     ok "Moved the previous Arc to the Trash (your backup keeps a copy)"
   fi
   cleanup_install
   trap - EXIT
 
   title "Switching off Arc's automatic updates"
-  defaults write "$ARC_PREFS_DOMAIN" SUEnableAutomaticChecks -bool NO
-  defaults write "$ARC_PREFS_DOMAIN" SUAutomaticallyUpdate -bool NO
-  defaults write "$ARC_PREFS_DOMAIN" shouldAutomaticallyUpdateArc -bool NO
-  ok "Update checks and installs off"
-  if [[ -e "$SPARKLE_CACHE" ]]; then
-    require_closed
-    to_trash "$SPARKLE_CACHE"
-    ok "Removed an update Arc had already downloaded"
+  if [[ "$(arc_state)" == closed ]]; then
+    cmd_updates_off
+  else
+    warn "Arc is running (or could not be checked), so its update settings were not changed."
+    warn "Quit Arc and run:  bash lifeboat updates-off"
   fi
 
   title "Now open Arc"
@@ -496,13 +596,10 @@ cmd_install() {
 2. If macOS asks for access to your keychain, read the dialog. Click "Allow"
    only if it names "Arc Safe Storage" (where Arc keeps your saved logins).
    Otherwise, click Deny.
-3. On the account screen choose "Create account" (NOT "Sign in"), with your
-   email and a NEW password. This account lives only in your database.
-4. On the import screen choose "No, I want to type in all my passwords again".
-   Your saved logins are still on this Mac; this only skips a re-import.
-5. Right away, finish the database (step 5 of 'bash lifeboat firebase-guide'):
-   switch off sign-ups, check there is exactly one account, then
-   'bash lifeboat rules <User UID>' and publish those final rules.
+3. Choose "Sign in" (NOT "Create account") with the email and password of the
+   account you created in the Firebase console.
+4. If an import screen appears, choose "No, I want to type in all my passwords
+   again". Your saved logins are still on this Mac; this only skips a re-import.
 
 If Arc starts with an empty sidebar ("Space 1"), see: bash lifeboat restore-sidebar
 In our test Arc showed "Sync Error: sign out of Arc ...". It did not affect local
@@ -512,76 +609,102 @@ EOF
 }
 
 # --- restore-sidebar ------------------------------------------------------------------
-# Restores the sidebar from a complete backup with its Firebase sync memory
+# Restores the sidebar from a checked backup with its Firebase sync memory
 # reset, so Arc treats it as new local data and uploads it, instead of
 # comparing it with the old server's memory and deleting it.
+RESTORE_YES=0
+RESTORE_TMP=""
+confirm_restore() {
+  [[ "$RESTORE_YES" == 1 ]] && return 0
+  [[ -t 0 ]] || die "Needs confirmation. Run it in Terminal, or add --yes."
+  local answer
+  read -r -p "Type restore to replace Arc's current sidebar with this one: " answer
+  [[ "$answer" == "restore" ]] || die "Stopped. Arc's sidebar was not changed."
+}
+cleanup_restore() {
+  if [[ -n "$RESTORE_TMP" && -e "$RESTORE_TMP" ]]; then
+    to_trash "$RESTORE_TMP" || true
+  fi
+  RESTORE_TMP=""
+}
+
 cmd_restore_sidebar() {
-  local yes=0 bdir=""
+  local bdir=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --yes) yes=1 ;;
+      --yes) RESTORE_YES=1 ;;
       *) bdir="$1" ;;
     esac
     shift
   done
-  [[ -n "$bdir" ]] || bdir="$(latest_backup)"
-  [[ -n "$bdir" ]] || die "No complete backup found. Usage: bash lifeboat restore-sidebar [--yes] <backup folder>"
-  [[ -f "$bdir/$BACKUP_MARKER" ]] || die "Not a complete Lifeboat backup: $bdir"
-  local src="$bdir/Arc/StorableSidebar.json"
-  [[ -f "$src" ]] || die "No sidebar in the backup: $src"
+  require_checked_backup "$bdir"
+  local src="$CHECKED_BACKUP/Arc/StorableSidebar.json"
+
+  # (a) Arc closed.
   require_closed
 
+  # (b) Build and read back the candidate, in a private folder.
   title "Preparing the restore (nothing changes yet)"
-  local work
-  work="$(mktemp -d "${TMPDIR:-/tmp}/arc-lifeboat-restore.XXXXXX")"
-  local cand="$work/StorableSidebar.json"
-  local s_counts c_counts
-  s_counts="$(sidebar_js check "$src")" || die "The backup's sidebar file is not a valid Arc sidebar. Nothing was changed."
+  local work cand s_counts c_counts
+  work="$(mktemp -d "$TMP_BASE/arc-lifeboat-restore.XXXXXX")"
+  cand="$work/StorableSidebar.json"
+  s_counts="$(sidebar_js check "$src")" || die "The backup's sidebar is not a valid Arc sidebar. Nothing was changed."
   sidebar_js reset "$src" "$cand" >/dev/null || die "Could not prepare the restore. Nothing was changed."
   c_counts="$(sidebar_js check "$cand")" || die "The prepared sidebar did not read back. Nothing was changed."
-  set -- $s_counts; local s_spaces="$1" s_items="$2"
+  set -- $s_counts; local spaces="$1" items="$2"
   set -- $c_counts
-  [[ "$1" == "$s_spaces" && "$2" == "$s_items" && "$3" == "reset" ]] \
+  [[ "$1" == "$spaces" && "$2" == "$items" && "$3" == "reset" ]] \
     || die "The prepared sidebar does not match the backup. Nothing was changed."
-  ok "From: $src"
-  ok "Prepared: $s_spaces spaces, $s_items items, sync memory reset"
 
-  title "Before you confirm: clear Arc's sidebar copy in YOUR database"
-  cat <<'EOF'
-Arc has probably already uploaded its new, empty sidebar. If it stays there,
-Arc will download "empty" over your restore. In the Firebase console:
-  Firestore -> Data -> "sync" -> "sidebar" -> the collection named after
-  your User UID -> its three-dot menu -> "Delete collection".
-Delete ONLY that one collection (sync/sidebar/<your User UID>). Nothing else.
-EOF
-
-  if [[ "$yes" != 1 ]]; then
-    [[ -t 0 ]] || die "Needs confirmation. Run it in Terminal, or add --yes."
-    local answer
-    read -r -p "Type restore to replace Arc's current sidebar with this one: " answer
-    [[ "$answer" == "restore" ]] || die "Stopped. Nothing was changed."
-  fi
-
-  require_closed
+  # (c) Safety copy of the current sidebar, and the candidate staged in the
+  #     same folder so the final step is a single rename.
   mkdir -p "$ARC_DATA"
-  local cur="$ARC_DATA/StorableSidebar.json"
+  local cur="$ARC_DATA/StorableSidebar.json" keep=""
   if [[ -f "$cur" ]]; then
-    local keep
     keep="$cur.before-lifeboat-$(date +%Y%m%d-%H%M%S)"
     cp -p "$cur" "$keep" || die "Could not keep a copy of the current sidebar. Nothing was changed."
-    ok "Kept the current sidebar as $(basename "$keep")"
   fi
-  local tmp="$ARC_DATA/.StorableSidebar.json.lifeboat-$$"
-  cp "$cand" "$tmp" || die "Could not write the new sidebar. Nothing was changed."
-  mv "$tmp" "$cur" || die "Could not put the new sidebar in place. The current one is unchanged."
-  local after
-  after="$(sidebar_js check "$cur")" || die "The restored sidebar did not read back; your previous one is in the copy kept above."
-  set -- $after
-  ok "Restored: $1 spaces, $2 items"
+  RESTORE_TMP="$ARC_DATA/.StorableSidebar.json.lifeboat-$$"
+  trap 'cleanup_restore' EXIT
+  cp "$cand" "$RESTORE_TMP" || die "Could not stage the new sidebar. Arc's sidebar was not changed."
+  set -- $(sidebar_js check "$RESTORE_TMP") || true
+  [[ "${1:-}" == "$spaces" && "${2:-}" == "$items" ]] \
+    || die "The staged sidebar did not read back. Arc's sidebar was not changed."
   to_trash "$work" || true
-  say ""
-  say "Open Arc. Your spaces should be back, and Arc uploads them to your own database."
-  say "The backup keeps the original; the previous sidebar is kept beside the new one."
+
+  # (d) Show what will happen, and ask.
+  ok "From:    $src"
+  ok "Restore: $spaces spaces, $items items (sync memory reset)"
+  [[ -n "$keep" ]] && ok "Current sidebar kept as: $(basename "$keep")"
+  confirm_restore
+
+  # (e) Arc still closed, then one rename, then read back.
+  require_closed
+  mv "$RESTORE_TMP" "$cur" || die "Could not put the new sidebar in place. Arc's sidebar was not changed."
+  RESTORE_TMP=""
+  trap - EXIT
+  local after
+  after="$(sidebar_js check "$cur")" \
+    || die "The restored sidebar did not read back. Your previous one is kept as $(basename "${keep:-none}")."
+  set -- $after
+  [[ "$1" == "$spaces" && "$2" == "$items" ]] \
+    || die "The restored sidebar does not match. Your previous one is kept as $(basename "${keep:-none}")."
+  ok "Restored on this Mac: $1 spaces, $2 items"
+
+  title "Before you open Arc: the copy in your database"
+  cat <<'EOF'
+Arc may already have uploaded a new, empty sidebar to your database, and could
+download it over this restore. In the Firebase console:
+  1. Firestore -> Data -> "sync" -> "sidebar" -> the collection named after your
+     User UID. Look at what is there.
+  2. If you are not sure it holds only what Arc created since you installed
+     (an empty "Space 1"), stop here and don't open Arc yet.
+  3. If there is anything you want to keep, keep it first: this tool cannot get
+     it back. Deleting documents in the console cannot be undone.
+  4. Then delete only the documents in that one collection
+     (sync/sidebar/<your User UID>). Nothing else.
+Then open Arc: your spaces should be back, and Arc uploads them to your database.
+EOF
 }
 
 # --- lock-updates -------------------------------------------------------------------------
@@ -625,6 +748,33 @@ EOF
   say "$ARC_UPDATE_HOST: $(describe_probe "$(probe_update_host)")"
 }
 
+# --- cleanup (lists only; never deletes) -----------------------------------------------------
+leftovers() {
+  local p
+  for p in "$BACKUP_STAGING_PREFIX"* "$(dirname "$ARC_APP")"/.lifeboat-staging.* \
+           "$TMP_BASE"/arc-lifeboat.* "$TMP_BASE"/arc-lifeboat-restore.*; do
+    [[ -e "$p" ]] && printf '%s\n' "$p"
+  done
+  return 0
+}
+cmd_cleanup() {
+  title "Leftover folders from unfinished runs"
+  local list
+  list="$(leftovers)"
+  if [[ -z "$list" ]]; then
+    ok "None found."
+    return 0
+  fi
+  printf '%s\n' "$list"
+  cat <<'EOF'
+
+None of these counts as a backup, and Lifeboat never deletes them for you.
+A ".lifeboat-staging" folder can hold your previous Arc (Arc.previous.app):
+check before removing it. To remove a folder: Finder -> Go -> Go to Folder,
+paste its path, then move it to the Trash.
+EOF
+}
+
 # --- status -------------------------------------------------------------------------------
 cmd_status() {
   title "Lifeboat for Arc $VERSION - status"
@@ -642,9 +792,11 @@ cmd_status() {
     printf 'Update %-30s %s\n' "$k:" "$v"
   done
   say "Update server:    $(describe_probe "$(probe_update_host)")"
-  local last
+  local last n
   last="$(latest_backup)"
-  say "Latest backup:    ${last:-none complete}"
+  say "Latest backup:    ${last:-none complete} (checked again before use)"
+  n="$(leftovers | grep -c . || true)"
+  [[ "$n" == 0 ]] || say "Leftovers:        $n folder(s) from unfinished runs; see 'bash lifeboat cleanup'"
 }
 
 # --- help -------------------------------------------------------------------------------------
@@ -658,14 +810,16 @@ use this as a bridge while you choose your next browser.
 Usage: bash lifeboat <command>
 
   backup                        Copy Arc's app, data and settings (quit Arc first)
-  firebase-guide                Steps to create your own free Firebase project
+  firebase-guide                Create your Firebase project, account and locked database
+  rules <User UID>              Print the database rules for your account
   install <plist>               Install genuine Arc $ARC_RELEASE_VERSION pointed at your project
-  rules <User UID>              Print the final database rules for your account
+  updates-off                   Switch off Arc's update settings (install does this)
   restore-sidebar [--yes] [dir] Bring back your spaces and pinned tabs from a backup
   lock-updates                  Firewall rule for Arc's update server, and a test
+  cleanup                       List leftover folders from unfinished runs
   status                        What is installed and how it is set up
 
-Order: backup -> firebase-guide -> install -> rules -> (restore-sidebar) -> lock-updates
+Order: backup -> firebase-guide -> rules -> install -> (restore-sidebar) -> lock-updates
 EOF
 }
 
@@ -675,10 +829,12 @@ main() {
   case "$cmd" in
     backup)           cmd_backup "$@" ;;
     firebase-guide)   cmd_firebase_guide "$@" ;;
-    install)          cmd_install "$@" ;;
     rules)            cmd_rules "$@" ;;
+    install)          cmd_install "$@" ;;
+    updates-off)      cmd_updates_off "$@" ;;
     restore-sidebar)  cmd_restore_sidebar "$@" ;;
     lock-updates)     cmd_lock_updates "$@" ;;
+    cleanup)          cmd_cleanup "$@" ;;
     status)           cmd_status "$@" ;;
     help|-h|--help)   cmd_help ;;
     --version)        say "$VERSION" ;;
@@ -686,4 +842,7 @@ main() {
   esac
 }
 
-main "$@"
+# Tests source this file with LIFEBOAT_NO_MAIN=1 to call functions directly.
+if [[ "${LIFEBOAT_NO_MAIN:-}" != 1 ]]; then
+  main "$@"
+fi
