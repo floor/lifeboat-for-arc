@@ -6,3 +6,7 @@ Arc-Lifeboat-Backup-*/
 .arc-lifeboat-backup.*/
 *.zip
 .DS_Store
+
+# App build output
+app/.build/
+app/build/
