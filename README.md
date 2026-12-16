@@ -4,6 +4,20 @@ Keep the Arc browser running on **your own** free Firebase project after The Bro
 
 > **Not affiliated with The Browser Company.** Arc is their trademark. This tool never redistributes Arc: it downloads Arc from Arc's own release server, checks that it is genuinely signed by The Browser Company, and changes one file in your own copy.
 
+## Download the app
+
+**Lifeboat**, for Arc users, is a Mac app that does every step below for you: it backs up Arc, creates your own Firebase project with your Google account, makes one Arc account that only you can use, installs Arc connected to it, and brings your spaces back if Arc starts empty. It signs out of Google when it is done, also if you quit it early, and tells you if anything about the sign-out did not work.
+
+- Download: [Lifeboat 0.4.0](https://github.com/floor/lifeboat-for-arc/releases/latest) (macOS 14 or later, signed and notarized by Apple). Unzip it, move Lifeboat to Applications and open it. The release page lists the file's SHA-256.
+- Lifeboat asks you to type an email and a new password for your Arc account, and to pick where your database lives (Europe or the United States).
+- Google lets two things be done only in its website, so Lifeboat opens the page and waits: accepting the Firebase terms (first project only), and turning on "Email/Password" sign-in.
+- It downloads Google's official Firebase command-line tool (about 300 MB, checked against its published checksum). On Apple silicon that tool needs Rosetta; Lifeboat offers to install it.
+- It asks before it replaces Arc, and before it replaces Arc's sidebar. Before it deletes anything in your database it saves a full copy in your backup and asks you (keeping them is the default); if anything is unclear it deletes nothing and tells you what to check before you open Arc. A plain-text log (no passwords, no tokens) is kept in `~/Library/Logs/Lifeboat/`.
+- Status: the app's steps with Google are **not tested against Google yet**; they are tested with a stand-in (see Testing). Until we have run it on a disposable project, prefer the command-line steps below.
+- To build it yourself: `bash app/build.sh` (needs Xcode). See `app/`.
+
+The rest of this page is the command-line version, `bash lifeboat`, which the app uses under the hood.
+
 ## Read this first: it is a bridge, not a home
 
 Arc no longer receives security updates. Arc is built on Chromium, and every month without patches makes it a bit riskier, especially for a browser that holds your logins. We built this so you can keep working the way you are used to **while you choose your next browser**, not to run Arc forever.
@@ -107,6 +121,8 @@ At any time, `bash lifeboat status` shows what is installed, which Firebase proj
 ## Testing
 
 `tests/run.sh` runs the commands end to end on synthetic data in a scratch folder, with the `LIFEBOAT_*` overrides. It never touches your real Arc, its data, its settings or any Firebase project. It fails closed: it first tests its own guards (`bash tests/run.sh --guards-only` runs only those), then checks that every write and every `LIFEBOAT_*` setting stays inside the scratch folder, and stops at the first setup failure. See the top of the file.
+
+`tests/app.sh` runs the built app end to end the same way: scratch folders only, the same guards (and the app checks them again before it starts), and a stand-in for Google and Firebase that only records what would be done. It needs `LIFEBOAT_RELEASE_ZIP`, a local copy of the Arc release; it downloads nothing. `swift test` in `app/` runs the app's own unit and flow tests.
 
 ## Credits
 
