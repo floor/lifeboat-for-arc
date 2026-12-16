@@ -50,6 +50,8 @@ title() { printf '\n%s%s%s\n' "$B" "$*" "$N"; event step "$*"; }
 ok()    { printf '%s✔%s %s\n' "$G" "$N" "$*"; event ok "$*"; }
 warn()  { printf '%s!%s %s\n' "$Y" "$N" "$*" >&2; event warn "$*"; }
 die()   { printf '%s✘ %s%s\n' "$R" "$*" "$N" >&2; event error "$*"; exit 1; }
+# die_at <stage> <message>: for the app, which step of an install failed.
+die_at() { event result failed_stage="$1"; shift; die "$@"; }
 
 plist_get() { plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
 
@@ -416,6 +418,7 @@ INSTALL_DONE=0
 
 manual_restore_note() {
   warn "Your previous Arc is kept at: $INSTALL_PREV"
+  event result previous_app=$INSTALL_PREV
   if [[ "$INSTALL_DONE" == 1 ]]; then
     say "  The new Arc is installed. You can move that old copy to the Trash yourself." >&2
   else
@@ -556,14 +559,15 @@ cmd_install() {
   ok "Genuine Arc $ARC_RELEASE_VERSION ($ARC_RELEASE_BUILD), signed by The Browser Company ($ARC_TEAM_ID)"
 
   title "Preparing your copy beside the installed app"
-  INSTALL_STAGING="$(mktemp -d "$(dirname "$ARC_APP")/.lifeboat-staging.XXXXXX")"
+  INSTALL_STAGING="$(mktemp -d "$(dirname "$ARC_APP")/.lifeboat-staging.XXXXXX")" \
+    || die_at staging "Could not create a folder beside $ARC_APP. Nothing was changed."
   local staged="$INSTALL_STAGING/Arc.app"
   local prev="$INSTALL_STAGING/Arc.previous.app"
   local aside="$INSTALL_STAGING/Arc.new-not-used.app"
-  ditto "$orig" "$staged"
+  ditto "$orig" "$staged" || die_at staging "Could not prepare the new Arc beside the installed one. Nothing was changed."
   # The only change: Arc's Firebase config. Never edit Contents/Info.plist:
   # macOS then refuses to launch the app.
-  cp "$cfg" "$staged/$CONFIG_IN_APP"
+  cp "$cfg" "$staged/$CONFIG_IN_APP" || die_at staging "Could not prepare the new Arc beside the installed one. Nothing was changed."
   only_config_changed "$orig" "$staged" "$work" \
     || die "The prepared copy differs from the verified download in more than the config file. Stopping."
   ok "Compared with the verified download: only $CONFIG_IN_APP changed"
@@ -577,15 +581,15 @@ cmd_install() {
   swap_in_app "$staged" "$ARC_APP" "$prev" || rc=$?
   case "$rc" in
     0) ;;
-    1) die "Could not move the current Arc aside. Nothing was changed." ;;
-    2) die "Could not put the new Arc in place. Your previous Arc is where it was." ;;
-    *) die "Could not put the new Arc in place, and could not put your previous Arc back." ;;
+    1) die_at move_aside "Could not move the current Arc aside. Nothing was changed." ;;
+    2) die_at put_in_place "Could not put the new Arc in place. Your previous Arc is where it was." ;;
+    *) die_at put_back "Could not put the new Arc in place, and could not put your previous Arc back." ;;
   esac
   if ! installed_ok "$pid"; then
     if roll_back_app "$ARC_APP" "$aside"; then
-      die "The installed app did not check out. Your previous Arc is back in place."
+      die_at installed_check "The installed app did not check out. Your previous Arc is back in place."
     fi
-    die "The installed app did not check out, and putting your previous Arc back did not finish."
+    die_at put_back "The installed app did not check out, and putting your previous Arc back did not finish."
   fi
   INSTALL_DONE=1
   ok "Installed $ARC_APP (Arc $ARC_RELEASE_VERSION, project $pid)"
@@ -600,7 +604,9 @@ cmd_install() {
   title "Switching off Arc's automatic updates"
   if [[ "$(arc_state)" == closed ]]; then
     cmd_updates_off
+    event result updates=off
   else
+    event result updates=skipped
     warn "Arc is running (or could not be checked), so its update settings were not changed."
     warn "Quit Arc and run:  bash lifeboat updates-off"
   fi

@@ -261,6 +261,7 @@ echo "previous-marker" | g_write "$PREV_MARK"
 
 # --- 9. Install: verification fails and the move back fails ----------------------------------------------
 run_sourced 9 '
+  EVENTS=1
   installed_ok() { return 1; }
   mv() { if [[ "$1" == *Arc.previous.app && "$2" == "$LIFEBOAT_APP" ]]; then return 1; fi; command mv "$@"; }
   cmd_install "$CFG"'
@@ -269,6 +270,7 @@ STG="$(first_match "$T/Applications"/.lifeboat-staging.*)"
 check "verify fails + move back fails: staging kept" test -d "${STG:-/nonexistent}"
 check "verify fails + move back fails: previous app kept in staging" test -f "${STG:-/nonexistent}/Arc.previous.app/Contents/Resources/lifeboat-test-previous"
 check "verify fails + move back fails: tells the path" has "$T/logs/9" "previous Arc is kept at"
+check "verify fails + move back fails: events name the stage and the kept app" bash -c 'grep -qx "@lifeboat result failed_stage=put_back" "$1" && grep -q "^@lifeboat result previous_app=.*/Arc.previous.app$" "$1"' _ "$T/logs/9"
 put_back_by_hand
 check "manual put-back restores the previous app" test -f "$PREV_MARK"
 
@@ -290,6 +292,25 @@ run_sourced 10 '
 check "verify fails + rollback: previous back in place" has "$T/logs/10" "Your previous Arc is back in place"
 check "verify fails + rollback: previous app is the installed one" test -f "$PREV_MARK"
 check "verify fails + rollback: staging cleaned" nothing_matches "$T/Applications"/.lifeboat-staging.*
+
+# --- 10b. Install: no folder can be made beside the app (as when macOS blocks it) ---------------------------
+run_sourced 10b '
+  EVENTS=1
+  mktemp() { if [[ "$*" == *.lifeboat-staging.* ]]; then return 1; fi; command mktemp "$@"; }
+  cmd_install "$CFG"'
+check "staging denied: stops, stage named" has "$T/logs/10b" "@lifeboat result failed_stage=staging"
+check "staging denied: previous app untouched" test -f "$PREV_MARK"
+check "staging denied: nothing left beside the app" nothing_matches "$T/Applications"/.lifeboat-staging.*
+
+# --- 10c. Install: Arc is opened right after the new app is in place ----------------------------------------
+run_sourced 10c '
+  EVENTS=1
+  installed_ok() { "$FAKE" 600 & echo $! | g_write "$T/fake2.pid"; sleep 0.3; [[ "$(plist_get "$ARC_APP/$CONFIG_IN_APP" PROJECT_ID)" == "$1" ]]; }
+  cmd_install "$CFG"'
+kill "$(cat "$T/fake2.pid")" 2>/dev/null || true; sleep 0.2
+check "Arc opened after install: installed" has "$T/logs/10c" "@lifeboat result installed_project=lifeboat-test-project"
+check "Arc opened after install: updates reported as skipped" has "$T/logs/10c" "@lifeboat result updates=skipped"
+check "Arc opened after install: not reported as off" lacks "$T/logs/10c" "@lifeboat result updates=off"
 
 # --- 11. Restore -----------------------------------------------------------------------------------------------
 LIVE="$LIFEBOAT_DATA/StorableSidebar.json"
