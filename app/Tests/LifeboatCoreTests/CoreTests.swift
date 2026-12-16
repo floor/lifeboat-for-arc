@@ -83,6 +83,28 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(u.milestones, ["signed in"])
     }
 
+    /// The pinned tool styles the URL; a terminal may send CRLF; escapes can be
+    /// split between reads.
+    func testLoginMonitorStyledCRLFAndSplitEscapes() {
+        let url = "https://accounts.google.com/o/oauth2/auth?client_id=1&state=SYNTHst&code_challenge=SYNTHch"
+        for (a, b) in [
+            ("Visit this URL:\r\n\u{1B}[1m\u{1B}[4m" + url, "\u{1B}[24m\u{1B}[22m\r\n"),
+            ("Visit this URL:\r\n\u{1B}[1m\u{1B}[4m" + url + "\u{1B}[2", "4m\u{1B}[22m\r\n"),
+            ("Visit this URL:\n\u{1B}[1m" + url + "\u{1B}", "[22m\n"),
+            ("Visit this URL:\r" + url, "\r"),
+        ] {
+            let m = LoginMonitor()
+            XCTAssertNil(m.feed(a).url)
+            XCTAssertEqual(m.feed(b).url?.absoluteString, url, a.debugDescription)
+        }
+    }
+
+    func testAttestIsMasked() {
+        let r = Log.redact("https://auth.firebase.tools/login?attest=SYNTHa1&session=SYNTHs2")
+        XCTAssertFalse(r.contains("SYNTHa1"))
+        XCTAssertFalse(r.contains("SYNTHs2"))
+    }
+
     func testLoginMonitorStopsAtRemoteFallback() {
         let m = LoginMonitor()
         let first = m.feed("To sign in to the Firebase CLI:\n1. Take note of the ses")

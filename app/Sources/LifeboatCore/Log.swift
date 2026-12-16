@@ -35,7 +35,7 @@ public final class Log: @unchecked Sendable {
         (#"1//[A-Za-z0-9._\-]+"#, "1//[hidden]"),
         (#"(?i)bearer\s+[A-Za-z0-9._\-]+"#, "Bearer [hidden]"),
         (#"(?i)"(access_token|refresh_token|id_token|password|code_verifier|idToken|refreshToken)"\s*:\s*"[^"]*""#, "\"$1\":\"[hidden]\""),
-        (#"(?i)([?&](code|state|token|code_challenge|session|session_id|sessionid|attestation|login_hint|auth_code|authorizationcode|key|access_token|id_token)=)[^&\s"]+"#, "$1[hidden]"),
+        (#"(?i)([?&](code|state|token|code_challenge|session|session_id|sessionid|attestation|attest|login_hint|auth_code|authorizationcode|key|access_token|id_token)=)[^&\s"]+"#, "$1[hidden]"),
         // Session IDs and codes printed on their own ("session ID: …").
         (#"(?i)((session|authorization)[ _-]?(id|code)\W{0,3}\s*)[A-Za-z0-9._~\-/+=]{6,}"#, "$1[hidden]"),
         // A code passed to the sign-in command.

@@ -57,7 +57,11 @@ public final class SetupFlow: ObservableObject {
     @Published public private(set) var cancelAllowed = true
     @Published public private(set) var signInURL: URL?
     @Published public private(set) var waitNote = ""
+    /// Start is offered only once the startup cleanup is done and nothing of
+    /// an earlier sign-in is left on this Mac.
+    @Published public private(set) var ready = false
     @Published public private(set) var startupNote = ""
+    @Published public private(set) var reminder = ""
 
     // Shown on the later screens.
     @Published public private(set) var accountEmail = ""
@@ -66,9 +70,16 @@ public final class SetupFlow: ObservableObject {
     @Published public private(set) var backupPath = ""
     @Published public private(set) var backupCounts = ""
     @Published public private(set) var pinnedBackup = ""
+    @Published public private(set) var keptSidebar = ""
+    @Published public private(set) var exportPath = ""
     @Published public private(set) var replacing = true
+    @Published public private(set) var installProblem = ""
     @Published public private(set) var remoteCount = 0
-    @Published public private(set) var remoteNote = ""
+    /// Set when the spaces are back on this Mac but the copy in the database
+    /// still needs a look before Arc is opened. Never cleared by a later step.
+    @Published public private(set) var cloudCheck: String?
+    /// nil: not known (Arc not installed by this run).
+    @Published public private(set) var updatesOff: Bool?
     @Published public private(set) var notes: [String] = []
     @Published public private(set) var signOutReport: SignOutReport?
     public let arcAppPath: String
@@ -80,11 +91,14 @@ public final class SetupFlow: ObservableObject {
     let system: SystemActions
 
     private var runTask: Task<Void, Never>?
+    private var cleanupTask: Task<SignOutReport, Never>?
     private var pending: CheckedContinuation<Choice, Never>?
     private var cancelRequested = false
     private var ended = false
+    private var signUpMayBeOpen = false
     private var status: [String: String] = [:]
     private var configFile: URL { env.supportDir.appendingPathComponent("GoogleService-Info.plist") }
+    private var reminderFile: URL { env.supportDir.appendingPathComponent("reminder.txt") }
     /// Polling is fast in scratch use.
     private var pollScale: Double { env.scratch ? 0.02 : 1 }
 
@@ -104,38 +118,79 @@ public final class SetupFlow: ObservableObject {
 
     enum Stop: Error { case cancelled, failed(String) }
 
-    // MARK: - Startup and quitting
+    // MARK: - Startup, cleanup and quitting
 
-    /// A Google sign-in left by an earlier run (for example a crash) is signed
-    /// out before anything else.
-    public func recoverEarlierSignIn() async {
-        guard firebase.hasStoredSignIn else { return }
-        log.write("A Google sign-in from an earlier run was found; signing out first")
-        let r = await firebase.signOut()
-        signOutReport = r
-        startupNote = r.clean
-            ? "Lifeboat signed out of a Google sign-in left from an earlier run."
-            : "A Google sign-in was left from an earlier run. " + SetupFlow.signOutText(r)
+    /// Before Start is offered: a reminder left by an earlier run is shown,
+    /// a Google sign-in left by an earlier run (for example a crash) is signed
+    /// out, and everything the Firebase tool keeps on this Mac is removed.
+    public func startUp() async {
+        if let r = try? String(contentsOf: reminderFile, encoding: .utf8), !r.isEmpty { reminder = r }
+        if firebase.hasStoredSignIn {
+            log.write("A Google sign-in from an earlier run was found; signing out first")
+            let r = await cleanUp()
+            signOutReport = r
+            startupNote = r.clean
+                ? "Lifeboat signed out of a Google sign-in left from an earlier run."
+                : "A Google sign-in was left from an earlier run. " + SetupFlow.signOutText(r)
+            ready = r.localRemoved
+        } else {
+            ready = firebase.removeLocalFiles()
+            if !ready {
+                startupNote = "Lifeboat could not remove files left by Google's Firebase tool in ~/Library/Application Support/Lifeboat/firebase. Delete that folder, then open Lifeboat again."
+            }
+        }
+        log.write("Ready: \(ready)")
+    }
+
+    public func dismissReminder() {
+        try? FileManager.default.removeItem(at: reminderFile)
+        reminder = ""
+    }
+
+    /// Signs out and removes the tool's local files. One at a time: a second
+    /// caller waits for the first. It runs on its own, so cancelling the run
+    /// (Cancel, quitting) cannot stop it halfway; the tool's own time limit
+    /// bounds it.
+    func cleanUp() async -> SignOutReport {
+        if let t = cleanupTask { return await t.value }
+        let fb = firebase
+        let t = Task.detached { await fb.signOut() }
+        cleanupTask = t
+        let r = await t.value
+        cleanupTask = nil
+        return r
     }
 
     public var quitPolicy: QuitPolicy {
+        if cleanupTask != nil { return .running }
         if ended || runTask == nil { return .idle }
         return cancelAllowed ? .running : .critical
     }
 
     /// Stops the run the way Cancel does (the script cleans up its own staging;
-    /// the flow signs out), and returns when that is done.
+    /// the flow signs out), and returns when that, and any cleanup under way,
+    /// is done.
     public func stopForQuit() async {
         log.write("Quit requested")
-        guard runTask != nil, !ended else { return }
-        cancel()
-        await runTask?.value
+        if runTask != nil, !ended {
+            cancel()
+            await runTask?.value
+        }
+        if let t = cleanupTask { _ = await t.value }
+    }
+
+    /// Something the user still has to do, for the quit dialog.
+    public var unresolved: String? {
+        var parts: [String] = []
+        if let c = cloudCheck { parts.append(c) }
+        if let r = signOutReport, !r.clean { parts.append(SetupFlow.signOutText(r)) }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
     // MARK: - Buttons
 
     public func start(email: String, password: String, location: DatabaseLocation) {
-        guard runTask == nil else { return }
+        guard runTask == nil, ready else { return }
         accountEmail = email
         log.write("Start: database location \(location.rawValue)\(env.scratch ? " (scratch, fake Firebase)" : "")")
         runTask = Task { await self.run(password: password, location: location) }
@@ -163,11 +218,12 @@ public final class SetupFlow: ObservableObject {
         case .waitingEmailSignIn: system.openURL(Firebase.providersURL(projectID: projectID))
         case .signInIntro, .working: if let u = signInURL { system.openURL(u) }
         case .appManagement: system.openAppManagementSettings()
-        case .remoteManual: system.openURL(URL(string: "https://console.firebase.google.com/project/\(projectID)/firestore")!)
+        case .remoteManual, .confirmRemoteClear, .finished: system.openURL(firestoreConsoleURL)
         default: break
         }
     }
     public func openRevokePage() { system.openURL(SignOutReport.revokeURL) }
+    var firestoreConsoleURL: URL { URL(string: "https://console.firebase.google.com/project/\(projectID)/firestore")! }
 
     // MARK: - The run
 
@@ -195,8 +251,10 @@ public final class SetupFlow: ObservableObject {
                 try await waitForEmailSignIn()
                 // Sign-ups go off before the account exists, so there is no
                 // moment in which anyone could create another one.
+                signUpMayBeOpen = true
                 detail = "Turning off sign-ups…"
                 try await firebase.disableSignUp(projectID: projectID)
+                signUpMayBeOpen = false
                 detail = "Creating your account…"
                 uid = try await firebase.createAccount(projectID: projectID, email: accountEmail, password: password)
                 password = ""
@@ -212,6 +270,9 @@ public final class SetupFlow: ObservableObject {
         } catch {
             password = ""
             markRunningStep(.failed)
+            if signUpMayBeOpen {
+                notes.append("Sign-ups may still be on in your project \(projectID): anyone with Arc could create an account there. In the Firebase console, open Authentication, Settings, User actions, and turn off \"Enable create (sign-up)\". Or delete the project.")
+            }
             await signOut()
             switch error {
             case Stop.cancelled, FirebaseError.cancelled, is CancellationError:
@@ -367,17 +428,20 @@ public final class SetupFlow: ObservableObject {
                 cancelAllowed = false   // never stop in the middle of replacing the app
                 let r = await script.run(["install", configFile.path]) { e in Task { @MainActor in self.show(e) } }
                 cancelAllowed = true
-                notes += r.warnings.filter { !$0.hasPrefix("Your previous Arc is kept at") }
                 if r.values["installed_project"] == projectID {
+                    // Every warning stays visible, including where a previous
+                    // Arc is kept if it could not go to the Trash.
+                    notes += r.warnings
                     updates = r.values["updates"] ?? ""
                     return
                 }
                 switch r.values["failed_stage"] {
                 case "staging", "move_aside", "put_in_place":
-                    // Nothing was changed. macOS may block replacing another
-                    // developer's app until Lifeboat is allowed in Privacy &
-                    // Security > App Management.
+                    // Nothing was changed. One possible cause: macOS blocks
+                    // replacing another developer's app until Lifeboat is
+                    // allowed in Privacy & Security > App Management.
                     log.write("Install stopped at \(r.values["failed_stage"]!); nothing changed")
+                    installProblem = r.message
                     if await ask(.appManagement) == .go { continue }
                     throw Stop.cancelled
                 case "put_back":
@@ -389,7 +453,7 @@ public final class SetupFlow: ObservableObject {
             }
         }
         try? FileManager.default.removeItem(at: configFile)
-        if updates != "off" { try await turnOffUpdates() }
+        if updates == "off" { updatesOff = true } else { try await turnOffUpdates() }
     }
 
     /// The install could not switch off updates (Arc was open): do only that.
@@ -399,6 +463,7 @@ public final class SetupFlow: ObservableObject {
         screen = .working
         detail = "Switching off Arc's automatic updates…"
         let r = await script.run(["updates-off"]) { e in Task { @MainActor in self.show(e) } }
+        updatesOff = r.succeeded
         if !r.succeeded {
             notes.append("Arc's automatic updates could not be switched off (\(r.message)). Never accept an Arc update.")
         }
@@ -433,30 +498,136 @@ public final class SetupFlow: ObservableObject {
         let r = await script.run(["restore-sidebar", "--yes", pinnedBackup]) { e in Task { @MainActor in self.show(e) } }
         cancelAllowed = true
         guard r.succeeded else { throw Stop.failed(r.message) }
+        keptSidebar = r.values["kept"] ?? ""
 
-        // The copy Arc may have uploaded to the new database. Look first;
-        // delete only what was listed, shown and confirmed.
-        detail = "Looking at the sidebar copy in your database…"
+        // The spaces are back on this Mac. From here, whatever happens with
+        // the copy in the database (a choice, Cancel, an error), the run ends
+        // as "restored on this Mac", with what is left to check.
+        do {
+            if try await clearRemoteCopy() {
+                _ = await ask(.openArcAgain)
+            }
+        } catch {
+            setCloudCheck("Lifeboat stopped while handling that copy: \(SetupFlow.describe(error))")
+        }
+        return true
+    }
+
+    /// The copy Arc may have uploaded to the new database. Read it whole,
+    /// save it, show it; delete exactly that, only once confirmed; then look
+    /// again. true when the database holds no sidebar copy at the end.
+    func clearRemoteCopy() async throws -> Bool {
+        detail = "Reading the sidebar copy in your database…"
         let listing = try await firebase.listSidebarCopy(projectID: projectID, uid: uid)
         if let why = listing.uncertain {
-            remoteNote = "Lifeboat left the copy in your database alone: \(why)"
+            setCloudCheck("Lifeboat could not tell what is in the copy in your database (\(why)), so it deleted nothing.")
             _ = await ask(.remoteManual)
+            return false
+        }
+        if listing.documents.isEmpty {
+            log.write("The database holds no sidebar copy")
             return true
         }
-        if !listing.documents.isEmpty {
-            remoteCount = listing.documents.count
-            if await ask(.confirmRemoteClear) == .go {
-                screen = .working
-                detail = "Deleting \(remoteCount) documents…"
-                try await firebase.deleteSidebarDocuments(projectID: projectID, uid: uid, documents: listing.documents)
-            } else {
-                remoteNote = "You chose to leave the \(remoteCount) documents in your database."
-                _ = await ask(.remoteManual)
-                return true
-            }
+        let export = try writeExport(listing.documents)
+        exportPath = export.path
+        remoteCount = listing.documents.count
+        if await ask(.confirmRemoteClear) != .go {
+            setCloudCheck("You kept the \(remoteCount) documents in your database.")
+            _ = await ask(.remoteManual)
+            return false
         }
-        _ = await ask(.openArcAgain)
+        try await ensureArcClosed()
+        screen = .working
+        detail = "Deleting \(remoteCount) documents…"
+        var deleteError: Error?
+        do {
+            try await firebase.deleteSidebarDocuments(projectID: projectID, uid: uid, documents: listing.documents)
+        } catch {
+            deleteError = error
+        }
+        // Whatever the answer was (it can be lost), look again.
+        try await ensureArcClosed()
+        screen = .working
+        detail = "Checking your database again…"
+        let after: RemoteListing
+        do {
+            after = try await firebase.listSidebarCopy(projectID: projectID, uid: uid)
+        } catch {
+            setCloudCheck("Lifeboat could not check whether the \(remoteCount) documents were deleted (\(SetupFlow.describe(error))).")
+            _ = await ask(.remoteManual)
+            return false
+        }
+        let listed = Set(listing.documents.map(\.name))
+        let left = after.documents.filter { listed.contains($0.name) }.count
+        let added = after.documents.filter { !listed.contains($0.name) }.count
+        if after.uncertain != nil || left > 0 || added > 0 {
+            var what: [String] = []
+            if let e = deleteError { what.append("The delete was refused: \(SetupFlow.describe(e))") }
+            if after.uncertain != nil { what.append("Lifeboat could not read the copy again.") }
+            if left == remoteCount { what.append("None of the \(remoteCount) documents were deleted.") } else if left > 0 {
+                what.append("\(remoteCount - left) of the \(remoteCount) documents were deleted, \(left) are still there.")
+            } else if after.uncertain == nil {
+                what.append("The \(remoteCount) documents were deleted.")
+            }
+            if added > 0 { what.append("\(added) new documents appeared since (Arc open on another device?).") }
+            setCloudCheck(what.joined(separator: " "))
+            _ = await ask(.remoteManual)
+            return false
+        }
+        log.write("The \(remoteCount) documents are gone and nothing new appeared")
         return true
+    }
+
+    /// Writes the documents, whole, into the private backup folder, and reads
+    /// the file back before anything is deleted.
+    func writeExport(_ docs: [RemoteDocument]) throws -> URL {
+        let folder = URL(fileURLWithPath: pinnedBackup, isDirectory: true)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
+            throw Stop.failed("The backup folder is missing, so nothing was deleted.")
+        }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd_HHmmss"
+        let url = folder.appendingPathComponent("firestore-sidebar-\(f.string(from: Date())).json")
+        var objects: [Any] = []
+        for d in docs { objects.append(try JSONSerialization.jsonObject(with: d.json)) }
+        let export: [String: Any] = [
+            "about": "Firestore documents in sync/sidebar/<UID>, as Lifeboat read them before deleting them (Firestore REST format).",
+            "project": projectID,
+            "collection": "sync/sidebar/\(uid)",
+            "exportedAt": ISO8601DateFormatter().string(from: Date()),
+            "documents": objects,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: export, options: [.prettyPrinted, .sortedKeys])
+        guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw Stop.failed("Could not save a copy of the documents, so nothing was deleted.")
+        }
+        // Read back: same count, names and update times, in order.
+        guard let back = try? Data(contentsOf: url),
+              let o = try? JSONSerialization.jsonObject(with: back) as? [String: Any],
+              let list = o["documents"] as? [[String: Any]], list.count == docs.count,
+              zip(list, docs).allSatisfy({ $0["name"] as? String == $1.name && $0["updateTime"] as? String == $1.updateTime }) else {
+            throw Stop.failed("The saved copy of the documents did not read back, so nothing was deleted.")
+        }
+        log.write("Saved \(docs.count) documents to \(url.path)")
+        return url
+    }
+
+    func setCloudCheck(_ what: String) {
+        var t = what + " Your spaces are back on this Mac, but don't open Arc yet: it could download the copy in your database over them. In the Firebase console, open Firestore, Data, sync, sidebar, \(uid), and look first."
+        if !exportPath.isEmpty { t += " A full copy of the documents that were there is saved in \(exportPath)." }
+        if !keptSidebar.isEmpty { t += " The sidebar Arc had before the restore is kept as \(keptSidebar)." }
+        cloudCheck = t
+        log.write("Cloud copy needs a check")
+    }
+
+    static func describe(_ e: Error) -> String {
+        switch e {
+        case FirebaseError.failed(let m), Stop.failed(let m): return m
+        case FirebaseError.cancelled, Stop.cancelled, is CancellationError: return "stopped"
+        default: return String(describing: e)
+        }
     }
 
     // MARK: - Helpers
@@ -516,16 +687,25 @@ public final class SetupFlow: ObservableObject {
     /// Always asks the Firebase tool to sign out, even if sign-in did not
     /// finish: it may have stored a sign-in before it stopped.
     func signOut() async {
-        let r = await firebase.signOut()
+        let r = await cleanUp()
         signOutReport = r
-        log.write("Sign-out: \(r.clean ? "clean" : "NOT clean: \(r.tool), removed from this Mac: \(r.localRemoved)")")
+        log.write("Sign-out: \(r.clean ? "clean" : "NOT clean: \(r.tool), local files removed: \(r.localRemoved)")")
     }
 
     func end(_ s: Screen) {
         ended = true
         screen = s
         cancelAllowed = false
-        log.write("End: \(s)")
+        switch s {
+        case .failed: log.write("End: failed (the reason is shown on screen)")
+        default: log.write("End: \(s)")
+        }
+        // What is left to do survives quitting: shown again at the next start.
+        // No secrets: a project ID, paths, and what to check.
+        if let u = unresolved {
+            try? FileManager.default.createDirectory(at: env.supportDir, withIntermediateDirectories: true)
+            try? Data(("From your last Lifeboat run (project \(projectID)):\n\n" + u).utf8).write(to: reminderFile)
+        }
         log.flush()
         onFinish?(s)
     }
@@ -536,18 +716,22 @@ public final class SetupFlow: ObservableObject {
         return SetupFlow.signOutText(r)
     }
 
+    /// Two separate facts: what happened in the Google account, and what is
+    /// left on this Mac.
     nonisolated public static func signOutText(_ r: SignOutReport) -> String {
         let revoke = "To be sure, remove \"Firebase CLI\" from the apps with access to your Google account: myaccount.google.com/permissions"
-        switch (r.tool, r.localRemoved) {
-        case (.signedOut, true): return "Lifeboat has signed out of Google."
-        case (.notNeeded, true): return "Lifeboat is not signed in to Google."
-        case (.skippedUnverified, true):
-            return "Lifeboat removed its Google sign-in from this Mac, but did not run Google's Firebase tool to sign out, because the tool could not be verified. " + revoke
-        case (.failed, true):
-            return "Lifeboat removed its Google sign-in from this Mac, but Google's Firebase tool could not sign out. " + revoke
-        default:
-            return "Lifeboat could not remove its Google sign-in from this Mac (in ~/Library/Application Support/Lifeboat). " + revoke
+        let google: String
+        switch r.tool {
+        case .signedOut: google = "Lifeboat signed out of Google."
+        case .notNeeded: google = "Lifeboat is not signed in to Google."
+        case .unconfirmed: google = "Google's Firebase tool signed out but warned, so its access may still be listed in your Google account. " + revoke
+        case .skippedUnverified: google = "Lifeboat did not run Google's Firebase tool to sign out, because the tool could not be verified. " + revoke
+        case .failed: google = "Google's Firebase tool could not sign out. " + revoke
         }
+        let mac = r.localRemoved
+            ? "Nothing of the Firebase tool's sign-in is left on this Mac."
+            : "Lifeboat could not remove the Firebase tool's files (its sign-in among them) from ~/Library/Application Support/Lifeboat/firebase. Delete that folder."
+        return google + " " + mac
     }
 
     // MARK: - Autopilot (scratch tests only)
@@ -593,7 +777,20 @@ public final class SetupFlow: ObservableObject {
         }
         let steps = Step.allCases.map { "\($0)=\(String(describing: self.steps[$0] ?? .pending))" }.joined(separator: " ")
         let so = signOutReport.map { "\($0.tool) removed=\($0.localRemoved)" } ?? "none"
-        let text = "screen=\(name)\nmessage=\(message)\nproject=\(projectID)\nemail=\(accountEmail)\nsteps=\(steps)\nsignout=\(so)\nnotes=\(notes.joined(separator: " | "))\nlog=\(log.file.path)\n"
+        let text = """
+            screen=\(name)
+            message=\(message)
+            project=\(projectID)
+            email=\(accountEmail)
+            steps=\(steps)
+            signout=\(so)
+            cloud=\(cloudCheck ?? "")
+            export=\(exportPath)
+            updates=\(updatesOff.map { $0 ? "off" : "on" } ?? "unknown")
+            notes=\(notes.joined(separator: " | "))
+            log=\(log.file.path)
+
+            """
         try? Data(text.utf8).write(to: f)
     }
 }

@@ -25,7 +25,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let flow = FlowHolder.shared.flow, !FlowHolder.quitting else { return .terminateNow }
+        guard let flow = FlowHolder.shared.flow else { return .terminateNow }
+        // A quit is already waiting for the run to stop: this one waits too.
+        if FlowHolder.quitting { return .terminateCancel }
         let autopilot = flow.env.autopilot != nil
         switch flow.quitPolicy {
         case .idle:
@@ -51,22 +53,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             FlowHolder.quitting = true
             Task { @MainActor in
                 await flow.stopForQuit()
-                if autopilot { flow.writeAutopilotResult() }
+                if autopilot {
+                    flow.writeAutopilotResult()
+                } else if let u = flow.unresolved {
+                    // Shown before the app goes (it is also kept for the next start).
+                    let a = NSAlert()
+                    a.messageText = "Before you go"
+                    a.informativeText = u
+                    a.addButton(withTitle: "Quit")
+                    a.runModal()
+                }
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
             return .terminateLater
         }
     }
 
-    /// Last resort: if a sign-in is somehow still stored, remove it from this
-    /// Mac before the app ends (the next start also checks).
+    /// Last step, whatever the state: remove everything the Firebase tool
+    /// keeps on this Mac (sign-in, settings, cache, debug logs). The next
+    /// start checks again.
     @MainActor
     func applicationWillTerminate(_ notification: Notification) {
         guard let flow = FlowHolder.shared.flow else { return }
-        if flow.firebase.hasStoredSignIn {
-            flow.log.write("Quitting with a stored sign-in: removing it from this Mac")
-            flow.firebase.forgetStoredSignInNow()
-        }
+        let removed = flow.firebase.removeLocalFiles()
+        flow.log.write("Quitting: the Firebase tool's local files removed: \(removed)")
         flow.log.flush()
     }
 }

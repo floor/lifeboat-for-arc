@@ -52,27 +52,30 @@ public protocol FirebaseService: AnyObject, Sendable {
     func downloadConfig(projectID: String, appID: String, to file: URL) async throws
     func enableFirestore(projectID: String) async throws
     func createDatabase(projectID: String, location: DatabaseLocation) async throws
-    /// Whether Email/Password sign-in is on. A failed request is reported as
-    /// such, never as "off".
+    /// Whether Email/Password sign-in is on. A failed or unreadable answer is
+    /// reported as an error, never as "off".
     func emailSignIn(projectID: String) async -> EmailSignInState
     /// Returns the new account's UID.
     func createAccount(projectID: String, email: String, password: String) async throws -> String
     func disableSignUp(projectID: String) async throws
     func deployRules(projectID: String, rules: String) async throws
-    /// Lists the documents directly in sync/sidebar/<uid>. Anything Lifeboat
-    /// cannot account for (nested data, documents without a time, too many)
-    /// makes the listing "uncertain", and then nothing is deleted.
+    /// Reads the full documents directly in sync/sidebar/<uid>, every page,
+    /// strictly. Anything Lifeboat cannot account for (an answer it cannot
+    /// read, nested data, a document without a time, too many) makes the
+    /// listing "uncertain". It never reports "empty" for "could not read":
+    /// a failed request throws.
     func listSidebarCopy(projectID: String, uid: String) async throws -> RemoteListing
-    /// Deletes exactly these documents (each only if unchanged since listed).
-    /// Never recursive.
+    /// Deletes exactly these documents in one atomic commit, each only if
+    /// unchanged since listed: all are deleted or none. Never recursive.
     func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws
     /// True when a Google sign-in from Lifeboat may still be stored.
     var hasStoredSignIn: Bool { get }
-    /// Signs out of Google and forgets the stored sign-in. Says what worked.
+    /// Signs out of Google, then removes everything the Firebase tool keeps
+    /// on this Mac (sign-in, settings, cache, debug logs). Says what worked.
     func signOut() async -> SignOutReport
-    /// Last resort while the app is being closed: forget the stored sign-in
-    /// on this Mac right away (no network).
-    func forgetStoredSignInNow()
+    /// Removes everything the Firebase tool keeps on this Mac, without
+    /// starting it (startup and quitting). True when nothing is left.
+    func removeLocalFiles() -> Bool
 }
 
 public enum EmailSignInState: Equatable, Sendable {
@@ -80,13 +83,18 @@ public enum EmailSignInState: Equatable, Sendable {
     case error(String)
 }
 
+/// One document as Firestore returned it: its name, its update time, and the
+/// whole document (all fields) as JSON, for the export.
 public struct RemoteDocument: Equatable, Sendable {
     public let name: String        // full resource name
     public let updateTime: String
-    public init(name: String, updateTime: String) {
+    public let json: Data
+    public init(name: String, updateTime: String, json: Data) {
         self.name = name
         self.updateTime = updateTime
+        self.json = json
     }
+    public var id: String { String(name.split(separator: "/").last ?? "") }
 }
 
 public struct RemoteListing: Equatable, Sendable {
@@ -101,16 +109,21 @@ public struct RemoteListing: Equatable, Sendable {
 
 public struct SignOutReport: Equatable, Sendable {
     public enum Tool: Equatable, Sendable {
-        /// No stored sign-in: nothing to do.
+        /// No stored sign-in: nothing to sign out of.
         case notNeeded
-        /// The Firebase tool signed out (and revoked its access).
+        /// The Firebase tool signed out and printed no warning. (Google does
+        /// not let Lifeboat check the revocation itself.)
         case signedOut
+        /// The tool signed out locally but warned (it may not have revoked
+        /// its access in the Google account).
+        case unconfirmed
         /// The tool is missing or not verified, so it was not run.
         case skippedUnverified
         case failed(String)
     }
     public let tool: Tool
-    /// The stored sign-in is gone from this Mac.
+    /// Nothing of the Firebase tool's is left on this Mac (sign-in, settings,
+    /// cache, debug logs).
     public let localRemoved: Bool
     public init(tool: Tool, localRemoved: Bool) {
         self.tool = tool

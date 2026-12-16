@@ -5,14 +5,21 @@ import Foundation
 /// check the order. Modes (LIFEBOAT_FAKE_FIREBASE_MODE), comma-separated:
 ///   normal            terms not accepted on the first addFirebase; email
 ///                     sign-in off for the first two checks; two documents in
-///                     the remote sidebar copy
+///                     the remote sidebar copy (with real-looking spaces)
 ///   remote-empty      the remote sidebar copy is empty
 ///   remote-uncertain  the remote sidebar copy has nested data
+///   list-error        reading the remote copy fails
+///   delete-conflict   the delete commit is refused (a document changed)
+///   delete-lost       the delete commit's answer is lost (it did happen)
+///   remote-new        a new document appears right after the delete
 ///   fail-database     createDatabase fails
+///   fail-signup       turning off sign-ups fails
 ///   fail-signin       signIn fails
 ///   slow-signin       signIn waits (up to a minute) until cancelled
+///   slow-logout       signOut takes a second (and is not cancellable)
 ///   stale             a stored sign-in from an earlier run exists at start
 ///   logout-fails      signOut cannot sign the tool out
+///   local-stuck       the tool's local files cannot be removed
 ///   email-error       the sign-in config cannot be read
 public final class FakeFirebase: FirebaseService, @unchecked Sendable {
     let logFile: URL
@@ -21,6 +28,7 @@ public final class FakeFirebase: FirebaseService, @unchecked Sendable {
     private var addFirebaseCalls = 0
     private var emailChecks = 0
     private var stored: Bool
+    private var remote: [RemoteDocument]?
     public let uid = "FakeUid0123456789abcdefXYZ"
 
     public init(logFile: URL, mode: String) {
@@ -119,6 +127,7 @@ public final class FakeFirebase: FirebaseService, @unchecked Sendable {
     public func disableSignUp(projectID: String) async throws {
         record("disableSignUp \(projectID)")
         try await pause()
+        if has("fail-signup") { throw FirebaseError.failed("Fake sign-up switch failure.") }
     }
 
     public func createAccount(projectID: String, email: String, password: String) async throws -> String {
@@ -133,36 +142,70 @@ public final class FakeFirebase: FirebaseService, @unchecked Sendable {
         try await pause()
     }
 
-    func docs(_ projectID: String, _ uid: String) -> [RemoteDocument] {
-        let base = "projects/\(projectID)/databases/(default)/documents/sync/sidebar/\(uid)"
-        return [RemoteDocument(name: "\(base)/fakeA", updateTime: "2026-12-16T10:00:00.000001Z"),
-                RemoteDocument(name: "\(base)/fakeB", updateTime: "2026-12-16T10:00:00.000002Z")]
+    static func doc(_ base: String, _ id: String, _ t: String, title: String) -> RemoteDocument {
+        let d: [String: Any] = [
+            "name": "\(base)/\(id)", "createTime": t, "updateTime": t,
+            "fields": ["title": ["stringValue": title], "device": ["stringValue": "another Mac"]],
+        ]
+        let data = try! JSONSerialization.data(withJSONObject: d, options: [.sortedKeys])
+        return RemoteDocument(name: "\(base)/\(id)", updateTime: t, json: data)
+    }
+
+    /// The remote copy: two documents holding real-looking spaces (from
+    /// another device), until deleted.
+    func current(_ projectID: String, _ uid: String) -> [RemoteDocument] {
+        lock.withLock {
+            if remote == nil {
+                let base = "projects/\(projectID)/databases/(default)/documents/sync/sidebar/\(uid)"
+                remote = has("remote-empty") ? [] : [
+                    FakeFirebase.doc(base, "fakeA", "2026-12-16T10:00:00.000001Z", title: "Work"),
+                    FakeFirebase.doc(base, "fakeB", "2026-12-16T10:00:00.000002Z", title: "Research"),
+                ]
+            }
+            return remote!
+        }
     }
 
     public func listSidebarCopy(projectID: String, uid: String) async throws -> RemoteListing {
         record("listSidebarCopy \(projectID) sync/sidebar/\(uid)")
         try await pause()
-        if has("remote-uncertain") { return RemoteListing(documents: docs(projectID, uid), uncertain: "A document has nested data.") }
-        if has("remote-empty") { return RemoteListing(documents: [], uncertain: nil) }
-        return RemoteListing(documents: docs(projectID, uid), uncertain: nil)
+        if has("list-error") { throw FirebaseError.failed("Fake listing failure.") }
+        let docs = current(projectID, uid)
+        if has("remote-uncertain") { return RemoteListing(documents: [], uncertain: "A document there holds nested data.") }
+        return RemoteListing(documents: docs, uncertain: nil)
     }
 
     public func deleteSidebarDocuments(projectID: String, uid: String, documents: [RemoteDocument]) async throws {
-        let names = documents.map { ($0.name as NSString).lastPathComponent }.joined(separator: ",")
+        let names = documents.map(\.id).joined(separator: ",")
         record("deleteSidebarDocuments \(projectID) sync/sidebar/\(uid) n=\(documents.count) \(names)")
         try await pause()
+        if has("delete-conflict") { throw FirebaseError.failed("Fake conflict: a document changed (none were deleted).") }
+        let gone = Set(documents.map(\.name))
+        lock.withLock {
+            remote = (remote ?? []).filter { !gone.contains($0.name) }
+            if has("remote-new") {
+                let base = "projects/\(projectID)/databases/(default)/documents/sync/sidebar/\(uid)"
+                remote!.append(FakeFirebase.doc(base, "fakeNew", "2026-12-16T10:05:00.000000Z", title: "Space 1"))
+            }
+        }
+        if has("delete-lost") { throw FirebaseError.failed("Fake lost answer.") }
     }
 
     public func signOut() async -> SignOutReport {
         let was = lock.withLock { () -> Bool in let w = stored; stored = false; return w }
         record("signOut stored=\(was)")
-        if !was { return SignOutReport(tool: .notNeeded, localRemoved: true) }
-        if has("logout-fails") { return SignOutReport(tool: .failed("fake logout failure"), localRemoved: true) }
-        return SignOutReport(tool: .signedOut, localRemoved: true)
+        if has("slow-logout") {
+            // Like the real tool: a cancelled task would stop it, and report failure.
+            do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch {
+                record("signOut interrupted")
+                return SignOutReport(tool: .failed("interrupted"), localRemoved: !has("local-stuck"))
+            }
+        }
+        let local = !has("local-stuck")
+        if !was { return SignOutReport(tool: .notNeeded, localRemoved: local) }
+        if has("logout-fails") { return SignOutReport(tool: .failed("fake logout failure"), localRemoved: local) }
+        return SignOutReport(tool: .signedOut, localRemoved: local)
     }
 
-    public func forgetStoredSignInNow() {
-        lock.withLock { stored = false }
-        record("forgetStoredSignInNow")
-    }
+    public func removeLocalFiles() -> Bool { !has("local-stuck") }
 }

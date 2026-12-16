@@ -12,7 +12,7 @@ Keep the Arc browser running on **your own** free Firebase project after The Bro
 - Lifeboat asks you to type an email and a new password for your Arc account, and to pick where your database lives (Europe or the United States).
 - Google lets two things be done only in its website, so Lifeboat opens the page and waits: accepting the Firebase terms (first project only), and turning on "Email/Password" sign-in.
 - It downloads Google's official Firebase command-line tool (about 300 MB, checked against its published checksum). On Apple silicon that tool needs Rosetta; Lifeboat offers to install it.
-- It asks before it replaces Arc, and before it replaces Arc's sidebar. A plain-text log (no passwords, no tokens) is kept in `~/Library/Logs/Lifeboat/`.
+- It asks before it replaces Arc, and before it replaces Arc's sidebar. Before it deletes anything in your database it saves a full copy in your backup and asks you (keeping them is the default); if anything is unclear it deletes nothing and tells you what to check before you open Arc. A plain-text log (no passwords, no tokens) is kept in `~/Library/Logs/Lifeboat/`.
 - Status: the app's steps with Google are **not tested against Google yet**; they are tested with a stand-in (see Testing). Until we have run it on a disposable project, prefer the command-line steps below.
 - To build it yourself: `bash app/build.sh` (needs Xcode). See `app/`.
 

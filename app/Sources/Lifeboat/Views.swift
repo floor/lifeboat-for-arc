@@ -20,7 +20,7 @@ struct FlowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .task {
-            await flow.recoverEarlierSignIn()
+            await flow.startUp()
             if flow.env.autopilot != nil { WelcomeView.autopilotStart(flow) }
         }
     }
@@ -54,8 +54,16 @@ struct WelcomeView: View {
             .font(.callout)
             Text("It asks you to click twice in Google's website along the way, and before it replaces Arc.")
                 .font(.callout).foregroundStyle(.secondary)
+            if !flow.reminder.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(flow.reminder).font(.callout).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    Button("I Have Done This") { flow.dismissReminder() }
+                }
+            }
             if !flow.startupNote.isEmpty {
                 Text(flow.startupNote).font(.callout).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Form {
@@ -78,7 +86,7 @@ struct WelcomeView: View {
                 Button("Quit") { NSApp.terminate(nil) }
                 Button("Start") { flow.start(email: email, password: password, location: location) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(!(emailOK && passwordOK))
+                    .disabled(!(emailOK && passwordOK && flow.ready))
             }
         }
     }
@@ -149,23 +157,33 @@ struct RunView: View {
                 : "Install genuine Arc 1.167.1 connected to your project \(flow.projectID) in \(flow.arcAppPath)?",
                 primary: flow.replacing ? "Replace Arc" : "Install Arc", action: { flow.choose(.go) })
         case .appManagement:
-            Ask(text: "macOS did not let Lifeboat replace Arc. Open System Settings, Privacy & Security, App Management, turn on Lifeboat, then click Try Again. Nothing was changed.",
+            Ask(text: "Lifeboat could not replace Arc, and nothing was changed. The reason given: \(flow.installProblem)\n\nIf macOS blocked it: open System Settings, Privacy & Security, App Management, turn on Lifeboat, then click Try Again.",
                 primary: "Try Again", action: { flow.choose(.go) },
                 secondary: "Open System Settings", secondaryAction: flow.openAgain)
         case .openArc:
             OpenArcView(flow: flow)
         case .confirmRestore:
-            Ask(text: "Bring back your spaces? Lifeboat will replace Arc's sidebar on this Mac with the one from your backup (\(flow.backupCounts), in \(flow.pinnedBackup)), keeping a copy of the current one. Afterwards it shows you what Arc saved in your new database, before deleting anything.",
+            Ask(text: "Bring back your spaces? Lifeboat will replace Arc's sidebar on this Mac with the one from your backup (\(flow.backupCounts), in \(flow.pinnedBackup)), keeping a copy of the current one. Afterwards it reads the sidebar copy in your new database and asks you before deleting anything.",
                 primary: "Bring Back My Spaces", action: { flow.choose(.go) },
                 secondary: "Not Now", secondaryAction: { flow.choose(.cancel) })
         case .confirmRemoteClear:
-            Ask(text: "Your spaces are back on this Mac. Arc already saved \(flow.remoteCount) sidebar documents in your new database (sync/sidebar/\(flow.uid)), from after you signed in. If they stay, Arc may download them over your restored spaces. Delete exactly these \(flow.remoteCount) documents? Nothing else in your database is touched.",
-                primary: "Delete \(flow.remoteCount) Documents", action: { flow.choose(.go) },
-                secondary: "Leave Them", secondaryAction: { flow.choose(.cancel) })
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Your spaces are back on this Mac. Your database also holds \(flow.remoteCount) sidebar documents (sync/sidebar/\(flow.uid)). If they stay, Arc may download them over your restored spaces. Lifeboat cannot tell whether they are only what Arc made since you signed in, or spaces from another device.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("A full copy of these \(flow.remoteCount) documents is saved in:\n\(flow.exportPath)")
+                    .font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text("Delete exactly these \(flow.remoteCount) documents (all or none, and only if unchanged)? Nothing else in your database is touched.")
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Open the Firebase Console", action: flow.openAgain)
+                    Button("Delete \(flow.remoteCount) Documents") { flow.choose(.go) }
+                    Button("Keep Them") { flow.choose(.cancel) }.keyboardShortcut(.defaultAction)
+                }
+            }
         case .remoteManual:
             VStack(alignment: .leading, spacing: 12) {
-                Text(flow.remoteNote).fixedSize(horizontal: false, vertical: true)
-                Text("Before you open Arc: in the Firebase console, open Firestore, Data, sync, sidebar, \(flow.uid). If it holds only what Arc made since you signed in, delete those documents there. If you are not sure, don't open Arc yet: it could download that copy over your restored spaces. Deleting in the console cannot be undone.")
+                Text(flow.cloudCheck ?? "").fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                Text("In the console: if it holds only what Arc made since you signed in (an empty Space 1), delete those documents there, then open Arc. If you are not sure, don't open Arc yet. Deleting in the console cannot be undone.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Open the Firebase Console", action: flow.openAgain)
@@ -248,12 +266,22 @@ struct FinishedView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("All set").font(.largeTitle.bold())
-            Text("Arc is connected to your own project \(flow.projectID).")
+            if let check = flow.cloudCheck {
+                Text("Spaces back on this Mac").font(.largeTitle.bold())
+                Text("Arc is connected to your own project \(flow.projectID).")
+                Text("Before you open Arc: check the copy in your database.").font(.headline).foregroundStyle(.orange)
+                Text(check).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Button("Open the Firebase Console", action: flow.openAgain)
+            } else {
+                Text("All set").font(.largeTitle.bold())
+                Text("Arc is connected to your own project \(flow.projectID).")
+                Text("In Arc, sign in with \(flow.accountEmail) and the password you chose.")
+            }
             SignOutNote(flow: flow)
-            Text("In Arc, sign in with \(flow.accountEmail) and the password you chose.")
-            Text("Never accept an Arc update: it would replace this copy. Arc's automatic updates are off.")
-                .foregroundStyle(.secondary)
+            switch flow.updatesOff {
+            case true?: Text("Never accept an Arc update: it would replace this copy. Arc's automatic updates are off.").foregroundStyle(.secondary)
+            default: Text("Never accept an Arc update: it would replace this copy.").foregroundStyle(.secondary)
+            }
             if !flow.backupPath.isEmpty {
                 Text("Your backup: \(flow.backupPath)").font(.callout).textSelection(.enabled)
             }

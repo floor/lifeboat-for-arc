@@ -119,6 +119,10 @@ check "run 2: the backup shown is the one restored" \
   bash -c 'grep -hq "\$ lifeboat restore-sidebar --yes $2/Arc-Lifeboat-Backup-" "$1"/*.log' _ "$APP_LOGS" "$HOME"
 check "run 2: listed first, then deleted only the listed documents" \
   bash -c 'grep -A1 -x "listSidebarCopy $2 sync/sidebar/FakeUid0123456789abcdefXYZ" "$1" | grep -qx "deleteSidebarDocuments $2 sync/sidebar/FakeUid0123456789abcdefXYZ n=2 fakeA,fakeB"' _ "$T/logs/2.firebase" "$P2"
+check "run 2: looked again after the delete" bash -c '[ "$(grep -c "^listSidebarCopy" "$1")" = 2 ]' _ "$T/logs/2.firebase"
+check "run 2: the documents were saved whole in the backup first" \
+  bash -c 'f="$(sed -n "s/^export=//p" "$1")"; case "$f" in "$2"/Arc-Lifeboat-Backup-*/firestore-sidebar-*.json) ;; *) exit 1 ;; esac; [ "$(stat -f %Lp "$f")" = 600 ] && grep -q "\"Research\"" "$f"' _ "$R" "$HOME"
+check "run 2: no cloud warning (the copy is gone)" has "$R" "^cloud=$"
 check "run 2: signed out last" [ "$(tail -1 "$T/logs/2.firebase")" = "signOut stored=true" ]
 
 # --- 3. Cancel at the sign-in step --------------------------------------------------------------
@@ -171,6 +175,9 @@ check "run 9: finished" [ "$(value "$R" screen)" = finished ]
 check "run 9: spaces back on this Mac" [ "$(sidebar_check "$LIFEBOAT_DATA/StorableSidebar.json")" = "3 12 reset" ]
 check "run 9: listed, deleted nothing" bash -c 'grep -q "^listSidebarCopy" "$1" && ! grep -q "^deleteSidebarDocuments" "$1"' _ "$T/logs/9.firebase"
 check "run 9: the manual steps were shown" bash -c 'grep -hq "Screen: remoteManual" "$1"/*.log' _ "$APP_LOGS"
+check "run 9: the final screen says not to open Arc yet" has "$R" "^cloud=.*don't open Arc yet"
+check "run 9: the warning is kept for the next start" \
+  has "$HOME/Library/Application Support/Lifeboat/reminder.txt" "don't open Arc yet"
 
 echo
 echo "$PASS passed, $FAIL failed. Scratch folder: $T"
