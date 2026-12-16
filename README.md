@@ -8,7 +8,7 @@ Keep the Arc browser running on **your own** free Firebase project after The Bro
 
 **Lifeboat**, for Arc users, is a Mac app that does every step below for you: it backs up Arc, creates your own Firebase project with your Google account, makes one Arc account that only you can use, installs Arc connected to it, and brings your spaces back if Arc starts empty. It signs out of Google when it is done, also if you quit it early, and tells you if anything about the sign-out did not work.
 
-- Download: [Lifeboat on GitHub Releases](https://github.com/floor/lifeboat-for-arc/releases) (macOS 14 or later; coming soon, signed and notarized by Apple).
+- Download: [Lifeboat 0.4.0](https://github.com/floor/lifeboat-for-arc/releases/latest) (macOS 14 or later, signed and notarized by Apple). Unzip it, move Lifeboat to Applications and open it. The release page lists the file's SHA-256.
 - Lifeboat asks you to type an email and a new password for your Arc account, and to pick where your database lives (Europe or the United States).
 - Google lets two things be done only in its website, so Lifeboat opens the page and waits: accepting the Firebase terms (first project only), and turning on "Email/Password" sign-in.
 - It downloads Google's official Firebase command-line tool (about 300 MB, checked against its published checksum). On Apple silicon that tool needs Rosetta; Lifeboat offers to install it.
