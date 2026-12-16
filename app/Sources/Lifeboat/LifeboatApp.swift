@@ -31,6 +31,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let autopilot = flow.env.autopilot != nil
         switch flow.quitPolicy {
         case .idle:
+            // Anything left to do (a failed startup sign-out, a cloud check)
+            // is shown before the app goes; it is also kept for the next start.
+            if !autopilot, let u = flow.unresolved {
+                let a = NSAlert()
+                a.messageText = "Before you go"
+                a.informativeText = u
+                a.addButton(withTitle: "Quit")
+                a.runModal()
+            }
             return .terminateNow
         case .critical:
             if !autopilot {

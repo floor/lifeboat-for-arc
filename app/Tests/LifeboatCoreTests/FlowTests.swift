@@ -457,7 +457,8 @@ final class FlowTests: XCTestCase {
         await drive(flow, answers: FlowTests.yes)
         XCTAssertEqual(flow.screen, .failed("Fake sign-up switch failure."))
         XCTAssertFalse(names(dir).contains("createAccount"))
-        XCTAssertTrue(flow.notes.contains { $0.contains("Enable create (sign-up)") })
+        XCTAssertTrue(flow.signUpWarning?.contains("Enable create (sign-up)") == true)
+        XCTAssertNotNil(flow.unresolved)
     }
 
     // MARK: - Install stages

@@ -12,6 +12,7 @@ import Foundation
 ///   delete-conflict   the delete commit is refused (a document changed)
 ///   delete-lost       the delete commit's answer is lost (it did happen)
 ///   remote-new        a new document appears right after the delete
+///   reread-uncertain  reading the copy again (after the delete) is not understood
 ///   fail-database     createDatabase fails
 ///   fail-signup       turning off sign-ups fails
 ///   fail-signin       signIn fails
@@ -29,6 +30,7 @@ public final class FakeFirebase: FirebaseService, @unchecked Sendable {
     private var emailChecks = 0
     private var stored: Bool
     private var remote: [RemoteDocument]?
+    private var listCalls = 0
     public let uid = "FakeUid0123456789abcdefXYZ"
 
     public init(logFile: URL, mode: String) {
@@ -170,6 +172,8 @@ public final class FakeFirebase: FirebaseService, @unchecked Sendable {
         record("listSidebarCopy \(projectID) sync/sidebar/\(uid)")
         try await pause()
         if has("list-error") { throw FirebaseError.failed("Fake listing failure.") }
+        let n = lock.withLock { listCalls += 1; return listCalls }
+        if has("reread-uncertain"), n > 1 { return RemoteListing(documents: [], uncertain: "An answer from the database was not understood.") }
         let docs = current(projectID, uid)
         if has("remote-uncertain") { return RemoteListing(documents: [], uncertain: "A document there holds nested data.") }
         return RemoteListing(documents: docs, uncertain: nil)

@@ -32,6 +32,10 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
     let willLaunch: @Sendable ([String]) -> Void
     /// Sends one REST request (tests replace it; no network then).
     let transport: @Sendable (URLRequest) async throws -> (Int, Data)
+    /// How long the tool may take to sign out, and how long it then has
+    /// between SIGTERM and SIGKILL.
+    let logoutTimeout: Double
+    let stopGrace: Double
 
     var binary: URL { root.appendingPathComponent("bin/firebase") }
     var cliHome: URL { root.appendingPathComponent("home", isDirectory: true) }
@@ -45,7 +49,8 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
                 pinSHA256: String = FirebaseCLI.sha256, pinSize: Int64 = FirebaseCLI.size,
                 download: (@Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL)? = nil,
                 willLaunch: @escaping @Sendable ([String]) -> Void = { _ in },
-                transport: (@Sendable (URLRequest) async throws -> (Int, Data))? = nil) {
+                transport: (@Sendable (URLRequest) async throws -> (Int, Data))? = nil,
+                logoutTimeout: Double = 60, stopGrace: Double = 5) {
         self.root = supportDir.appendingPathComponent("firebase", isDirectory: true)
         self.log = log
         self.pinSHA256 = pinSHA256
@@ -54,6 +59,8 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
             try await Downloader(progress: progress, expected: FirebaseCLI.size).download(url)
         }
         self.willLaunch = willLaunch
+        self.logoutTimeout = logoutTimeout
+        self.stopGrace = stopGrace
         self.transport = transport ?? { req in
             let (data, resp) = try await URLSession.shared.data(for: req)
             return ((resp as? HTTPURLResponse)?.statusCode ?? 0, data)
@@ -149,41 +156,52 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
 
     // MARK: - Running the CLI
 
-    struct Output { let code: Int32; let stdout: String; let stderr: String }
+    struct Output {
+        let code: Int32
+        let stdout: String
+        let stderr: String
+        /// The deadline passed and the tool was stopped (its result is unknown).
+        var timedOut = false
+    }
 
     /// Runs the CLI, only if the file verifies right now. Logged: the command
-    /// and the exit status; the output stays in memory. `cancellable: false`
-    /// keeps it running when the calling task is cancelled (sign-out); the
-    /// timeout stops it in any case.
-    func cli(_ args: [String], directory: URL? = nil, cancellable: Bool = true, timeout: Double = 600) async throws -> Output {
-        try requireVerified()
-        log.write("$ firebase \(args.first ?? "")")
-        willLaunch(args)
-        let p = Process()
-        p.executableURL = binary
-        p.arguments = args
-        p.environment = cliEnvironment
-        p.currentDirectoryURL = directory ?? work
-        p.standardInput = FileHandle.nullDevice
-        let out = Pipe(), err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        let outData = DataBox(), errData = DataBox()
-        let g = DispatchGroup()
-        for (pipe, box) in [(out, outData), (err, errData)] {
-            g.enter()
-            DispatchQueue.global().async {
-                box.data = pipe.fileHandleForReading.readDataToEndOfFile()
-                g.leave()
-            }
-        }
-        let timer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
-        let code: Int32 = await withTaskCancellationHandler {
-            await withCheckedContinuation { (c: CheckedContinuation<Int32, Never>) in
+    /// and the exit status; the output stays in memory.
+    ///
+    /// `cancellable: true`: a cancellation, even one that lands while the tool
+    /// is being checked or started, means it is not started or is stopped.
+    /// `cancellable: false` (sign-out): it keeps running when the calling task
+    /// is cancelled. In both cases the deadline stops it: SIGTERM, then SIGKILL
+    /// after `grace`; reading its output is bounded too, and the process is
+    /// reaped before this returns.
+    func cli(_ args: [String], directory: URL? = nil, cancellable: Bool = true,
+             timeout: Double = 600, grace: Double = 5) async throws -> Output {
+        let child = ChildGuard(grace: grace)
+        return try await withTaskCancellationHandler {
+            if cancellable, Task.isCancelled { throw FirebaseError.cancelled }
+            try requireVerified()
+            log.write("$ firebase \(args.first ?? "")")
+            let p = Process()
+            p.executableURL = binary
+            p.arguments = args
+            p.environment = cliEnvironment
+            p.currentDirectoryURL = directory ?? work
+            p.standardInput = FileHandle.nullDevice
+            let out = Pipe(), err = Pipe()
+            p.standardOutput = out
+            p.standardError = err
+            let outDrain = PipeDrain(out), errDrain = PipeDrain(err)
+            let timer = DispatchWorkItem { child.expire() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+            defer { timer.cancel() }
+            let launches = willLaunch
+            let code: Int32? = await withCheckedContinuation { (c: CheckedContinuation<Int32?, Never>) in
                 p.terminationHandler = { c.resume(returning: $0.terminationStatus) }
                 do {
-                    try p.run()
+                    launches(args)
+                    if try !child.start(p) {
+                        p.terminationHandler = nil
+                        c.resume(returning: nil)
+                    }
                 } catch {
                     p.terminationHandler = nil
                     c.resume(returning: 127)
@@ -191,17 +209,21 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
                 try? out.fileHandleForWriting.close()
                 try? err.fileHandleForWriting.close()
             }
+            let drainEnd = DispatchTime.now() + 2   // one bound for both pipes
+            let o = Output(code: code ?? -1,
+                           stdout: String(decoding: outDrain.finish(until: drainEnd), as: UTF8.self),
+                           stderr: String(decoding: errDrain.finish(until: drainEnd), as: UTF8.self),
+                           timedOut: child.timedOut)
+            guard code != nil else {
+                log.write("  (not started: stopped first)")
+                throw FirebaseError.cancelled
+            }
+            log.write("  (exit \(o.code)\(o.timedOut ? ", stopped at the time limit" : ""))")
+            if cancellable, Task.isCancelled || (child.stopped && !o.timedOut) { throw FirebaseError.cancelled }
+            return o
         } onCancel: {
-            if cancellable, p.isRunning { p.terminate() }
+            if cancellable { child.stop() }
         }
-        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            g.notify(queue: .global()) { c.resume() }
-        }
-        timer.cancel()
-        log.write("  (exit \(code))")
-        if cancellable, Task.isCancelled { throw FirebaseError.cancelled }
-        return Output(code: code, stdout: String(decoding: outData.data, as: UTF8.self),
-                      stderr: String(decoding: errData.data, as: UTF8.self))
     }
 
     /// Runs with --json; returns "result" or throws with the CLI's error text
@@ -220,16 +242,17 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
     // MARK: - Sign-in
 
     public func signIn(onURL: @escaping @Sendable (URL) -> Void) async throws -> String {
-        try requireVerified()
+        if Task.isCancelled { throw FirebaseError.cancelled }
         log.write("Google sign-in: starting the Firebase tool's browser sign-in")
-        try requireVerified()
-        willLaunch(["login"])
-        let pty = PTYProcess(executable: binary, arguments: ["login"], environment: cliEnvironment, directory: work)
+        let pty = PTYProcess(executable: binary, arguments: ["login"], environment: cliEnvironment,
+                             directory: work, grace: stopGrace)
         lock.withLock { current = pty }
         defer { lock.withLock { current = nil } }
         let monitor = LoginMonitor()
         let log = self.log
-        let code = try await pty.run { chunk in
+        let launches = willLaunch
+        let verify = { [self] in try requireVerified() }
+        let code = try await pty.run(beforeStart: { try verify(); launches(["login"]) }) { chunk in
             let r = monitor.feed(chunk)
             for a in r.answers { pty.send(a) }
             if let url = r.url { onURL(url) }
@@ -420,6 +443,11 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
             let (status, json) = try await rest("GET", documentsURL(projectID, ["sync", "sidebar", uid], query: q), body: nil, project: projectID)
             guard status == 200 else { throw FirebaseError.failed(FirebaseCLI.apiError("Reading the sidebar in your database", status, json)) }
             guard let json else { return unsure("An answer from the database could not be read.") }
+            // A ListDocumentsResponse holds "documents" and/or "nextPageToken"
+            // (an empty object is a legal empty page), nothing else.
+            guard FirestoreShape.only(json, ["documents", "nextPageToken"]) else {
+                return unsure("An answer from the database was not understood.")
+            }
             if let raw = json["documents"] {
                 guard let list = raw as? [Any] else { return unsure("An answer from the database could not be read.") }
                 for item in list {
@@ -429,11 +457,11 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
                     guard directChild(name, of: prefix) != nil else {
                         return unsure("The database answered with a document outside sync/sidebar/<UID>.")
                     }
-                    // With showMissing, a document without times only holds nested data.
-                    guard let updated = d["updateTime"] as? String, d["createTime"] is String else {
-                        return unsure("A document there holds nested data.")
+                    // With showMissing, a document with only a name holds nested data.
+                    if Set(d.keys) == ["name"] { return unsure("A document there holds nested data.") }
+                    guard FirestoreShape.isDocument(d), let updated = d["updateTime"] as? String else {
+                        return unsure("A document was not understood.")
                     }
-                    if let f = d["fields"], !(f is [String: Any]) { return unsure("A document could not be read.") }
                     guard names.insert(name).inserted else { return unsure("The database listed a document twice.") }
                     let data = try JSONSerialization.data(withJSONObject: d, options: [.sortedKeys])
                     docs.append(RemoteDocument(name: name, updateTime: updated, json: data))
@@ -459,6 +487,9 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
             let (status, json) = try await rest("POST", url, body: ["pageSize": 1], project: projectID)
             guard status == 200 else { throw FirebaseError.failed(FirebaseCLI.apiError("Checking a document", status, json)) }
             guard let json else { return unsure("An answer from the database could not be read.") }
+            guard FirestoreShape.only(json, ["collectionIds", "nextPageToken"]) else {
+                return unsure("An answer from the database was not understood.")
+            }
             var ids: [String] = []
             if let raw = json["collectionIds"] {
                 guard let l = raw as? [String] else { return unsure("An answer from the database could not be read.") }
@@ -498,7 +529,31 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
 
     // MARK: - Sign-out and local files
 
-    public var hasStoredSignIn: Bool { FileManager.default.fileExists(atPath: configstore.path) }
+    /// Unless the sign-in file is proven absent, a sign-in may be stored.
+    public var hasStoredSignIn: Bool { !FirebaseCLI.confirmedAbsent(configstore) }
+
+    enum Presence { case absent, present, unknown }
+
+    /// lstat, without following links: absent only on ENOENT.
+    static func presence(_ url: URL) -> Presence {
+        var st = stat()
+        if lstat(url.path, &st) == 0 { return .present }
+        return errno == ENOENT ? .absent : .unknown
+    }
+
+    /// Proven gone: lstat says ENOENT, and the folder that held it (if it
+    /// exists) can be listed and does not show it.
+    static func confirmedAbsent(_ url: URL) -> Bool {
+        guard presence(url) == .absent else { return false }
+        let parent = url.deletingLastPathComponent()
+        switch presence(parent) {
+        case .absent: return true
+        case .unknown: return false
+        case .present:
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else { return false }
+            return !names.contains(url.lastPathComponent)
+        }
+    }
 
     public func signOut() async -> SignOutReport {
         lock.withLock { current }?.terminate()
@@ -507,8 +562,10 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
             if isVerified() {
                 do {
                     // Not stopped by a cancelled run; bounded in time.
-                    let o = try await cli(["logout", "--non-interactive"], cancellable: false, timeout: 60)
-                    tool = FirebaseCLI.logoutResult(code: o.code, output: o.stdout + "\n" + o.stderr)
+                    let o = try await cli(["logout", "--non-interactive"], cancellable: false,
+                                          timeout: logoutTimeout, grace: stopGrace)
+                    tool = o.timedOut ? .unconfirmed
+                        : FirebaseCLI.logoutResult(code: o.code, output: o.stdout + "\n" + o.stderr)
                 } catch {
                     tool = .failed("Google's Firebase tool could not be started to sign out.")
                 }
@@ -537,11 +594,13 @@ public final class FirebaseCLI: FirebaseService, @unchecked Sendable {
     /// folder (debug logs, rules), whatever the sign-in state. True when
     /// neither is left.
     public func removeLocalFiles() -> Bool {
-        let fm = FileManager.default
-        for d in [cliHome, work] where fm.fileExists(atPath: d.path) {
-            do { try fm.removeItem(at: d) } catch { log.write("Could not remove \(d.lastPathComponent): \(error.localizedDescription)") }
+        for d in [cliHome, work] where FirebaseCLI.presence(d) != .absent {
+            // removeItem does not follow a link at this path: it removes the link.
+            do { try FileManager.default.removeItem(at: d) } catch {
+                log.write("Could not remove \(d.lastPathComponent): \(error.localizedDescription)")
+            }
         }
-        return !fm.fileExists(atPath: cliHome.path) && !fm.fileExists(atPath: work.path)
+        return FirebaseCLI.confirmedAbsent(cliHome) && FirebaseCLI.confirmedAbsent(work)
     }
 
     // MARK: - REST
@@ -726,5 +785,68 @@ final class Downloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendabl
             continuation?.resume(throwing: error)
             continuation = nil
         }
+    }
+}
+
+/// Strict reading of Firestore REST answers: only the shapes Google documents
+/// are accepted; anything else is "not understood".
+enum FirestoreShape {
+    static func isTimestamp(_ v: Any?) -> Bool {
+        guard let s = v as? String else { return false }
+        return s.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$"#, options: .regularExpression) != nil
+    }
+
+    static func isBool(_ v: Any) -> Bool {
+        guard let n = v as? NSNumber else { return false }
+        return CFGetTypeID(n) == CFBooleanGetTypeID()
+    }
+
+    static func isNumber(_ v: Any) -> Bool {
+        guard let n = v as? NSNumber else { return false }
+        return CFGetTypeID(n) != CFBooleanGetTypeID()
+    }
+
+    static func only(_ d: [String: Any], _ keys: Set<String>) -> Bool { Set(d.keys).isSubset(of: keys) }
+
+    /// One Firestore Value: exactly one of the documented kinds, with the
+    /// documented JSON type.
+    static func isValue(_ v: Any, depth: Int = 0) -> Bool {
+        guard depth < 32, let d = v as? [String: Any], d.count == 1, let (k, x) = d.first else { return false }
+        switch k {
+        case "nullValue": return x is NSNull || (x as? String) == "NULL_VALUE"
+        case "booleanValue": return isBool(x)
+        case "integerValue":
+            return (x as? String)?.range(of: #"^-?[0-9]{1,19}$"#, options: .regularExpression) != nil
+        case "doubleValue":
+            return isNumber(x) || ["NaN", "Infinity", "-Infinity"].contains(x as? String ?? "")
+        case "timestampValue": return isTimestamp(x)
+        case "stringValue", "bytesValue", "referenceValue": return x is String
+        case "geoPointValue":
+            guard let g = x as? [String: Any], only(g, ["latitude", "longitude"]) else { return false }
+            return g.values.allSatisfy(isNumber)
+        case "arrayValue":
+            guard let a = x as? [String: Any], only(a, ["values"]) else { return false }
+            guard let raw = a["values"] else { return true }
+            guard let list = raw as? [Any] else { return false }
+            return list.allSatisfy { isValue($0, depth: depth + 1) }
+        case "mapValue":
+            guard let m = x as? [String: Any], only(m, ["fields"]) else { return false }
+            guard let raw = m["fields"] else { return true }
+            return isFields(raw, depth: depth + 1)
+        default: return false
+        }
+    }
+
+    static func isFields(_ v: Any, depth: Int = 0) -> Bool {
+        guard let f = v as? [String: Any] else { return false }
+        return f.values.allSatisfy { isValue($0, depth: depth) }
+    }
+
+    /// A Document: name, fields, createTime, updateTime, nothing else.
+    static func isDocument(_ v: Any) -> Bool {
+        guard let d = v as? [String: Any], only(d, ["name", "fields", "createTime", "updateTime"]),
+              d["name"] is String, isTimestamp(d["createTime"]), isTimestamp(d["updateTime"]) else { return false }
+        if let f = d["fields"] { return isFields(f) }
+        return true
     }
 }

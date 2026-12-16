@@ -329,6 +329,9 @@ struct SignOutNote: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if !r.clean { Button("Open Google Account Permissions") { flow.openRevokePage() } }
             }
+            if let w = flow.signUpWarning {
+                Text(w).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            }
             ForEach(flow.notes, id: \.self) { n in
                 Text(n).font(.callout).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }

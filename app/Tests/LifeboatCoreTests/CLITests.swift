@@ -30,7 +30,8 @@ final class CLITests: XCTestCase {
         "#!/bin/sh\necho \"$*\" >> '\(dir.path)/ran'\n" + (sleep > 0 ? "sleep \(sleep)\n" : "") + "printf '%s\\n' '\(say)'\nexit 0\n"
     }
 
-    func make(tool: ((TestDir) -> String)? = nil, download: URL? = nil, respond: Responder? = nil) throws -> Setup {
+    func make(tool: ((TestDir) -> String)? = nil, download: URL? = nil, respond: Responder? = nil,
+              logoutTimeout: Double = 60, stopGrace: Double = 5) throws -> Setup {
         let dir = try TestDir()
         let launches = Box<[String]>(), downloads = Box<String>(), requests = Box<Request>()
         let text = (tool ?? { CLITests.tool($0, say: "✔  Logged out from someone@example.com") })(dir)
@@ -53,7 +54,8 @@ final class CLITests: XCTestCase {
                 let r = Request(method: req.httpMethod ?? "", url: req.url?.absoluteString ?? "", body: body)
                 requests.add(r)
                 return respond?(r.method, r.url) ?? (500, Data())
-            })
+            },
+            logoutTimeout: logoutTimeout, stopGrace: stopGrace)
         for d in [cli.binary.deletingLastPathComponent(), cli.configstore.deletingLastPathComponent(), cli.work] {
             try FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }

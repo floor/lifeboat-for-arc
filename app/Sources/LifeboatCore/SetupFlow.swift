@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 
 /// The whole Lifeboat run, as one sequence. The window shows `screen`; the
@@ -72,6 +73,10 @@ public final class SetupFlow: ObservableObject {
     @Published public private(set) var pinnedBackup = ""
     @Published public private(set) var keptSidebar = ""
     @Published public private(set) var exportPath = ""
+    /// SHA-256 and size of the export as written, checked again right before
+    /// the delete.
+    private var exportDigest = ""
+    private var exportSize = 0
     @Published public private(set) var replacing = true
     @Published public private(set) var installProblem = ""
     @Published public private(set) var remoteCount = 0
@@ -81,6 +86,9 @@ public final class SetupFlow: ObservableObject {
     /// nil: not known (Arc not installed by this run).
     @Published public private(set) var updatesOff: Bool?
     @Published public private(set) var notes: [String] = []
+    /// Sign-ups may be open in the project (from the moment the user is sent
+    /// to switch on Email/Password until sign-ups are verified off).
+    @Published public private(set) var signUpWarning: String?
     @Published public private(set) var signOutReport: SignOutReport?
     public let arcAppPath: String
 
@@ -133,13 +141,35 @@ public final class SetupFlow: ObservableObject {
                 ? "Lifeboat signed out of a Google sign-in left from an earlier run."
                 : "A Google sign-in was left from an earlier run. " + SetupFlow.signOutText(r)
             ready = r.localRemoved
+            persistUnresolved()
         } else {
             ready = firebase.removeLocalFiles()
             if !ready {
                 startupNote = "Lifeboat could not remove files left by Google's Firebase tool in ~/Library/Application Support/Lifeboat/firebase. Delete that folder, then open Lifeboat again."
+                signOutReport = SignOutReport(tool: .notNeeded, localRemoved: false)
+                persistUnresolved()
             }
         }
         log.write("Ready: \(ready)")
+    }
+
+    /// What is left to do survives quitting: added to the reminder shown at
+    /// the next start (earlier, undismissed reminders are kept). No secrets:
+    /// a project ID, paths, and what to check.
+    func persistUnresolved() {
+        guard let u = unresolved else { return }
+        let existing = (try? String(contentsOf: reminderFile, encoding: .utf8)) ?? ""
+        let block = "From a Lifeboat run\(projectID.isEmpty ? "" : " (project \(projectID))"):\n\n" + u
+        if existing.contains(u) { return }
+        let text = existing.isEmpty ? block : existing + "\n\n---\n\n" + block
+        do {
+            try FileManager.default.createDirectory(at: env.supportDir, withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: reminderFile)
+        } catch {
+            let note = "Lifeboat could not save this for the next time you open it (\(error.localizedDescription)). Note it down."
+            if !notes.contains(note) { notes.append(note) }
+            log.write("Could not save the reminder")
+        }
     }
 
     public func dismissReminder() {
@@ -183,6 +213,7 @@ public final class SetupFlow: ObservableObject {
     public var unresolved: String? {
         var parts: [String] = []
         if let c = cloudCheck { parts.append(c) }
+        if let w = signUpWarning { parts.append(w) }
         if let r = signOutReport, !r.clean { parts.append(SetupFlow.signOutText(r)) }
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
@@ -251,7 +282,6 @@ public final class SetupFlow: ObservableObject {
                 try await waitForEmailSignIn()
                 // Sign-ups go off before the account exists, so there is no
                 // moment in which anyone could create another one.
-                signUpMayBeOpen = true
                 detail = "Turning off sign-ups…"
                 try await firebase.disableSignUp(projectID: projectID)
                 signUpMayBeOpen = false
@@ -271,7 +301,7 @@ public final class SetupFlow: ObservableObject {
             password = ""
             markRunningStep(.failed)
             if signUpMayBeOpen {
-                notes.append("Sign-ups may still be on in your project \(projectID): anyone with Arc could create an account there. In the Firebase console, open Authentication, Settings, User actions, and turn off \"Enable create (sign-up)\". Or delete the project.")
+                signUpWarning = "Sign-ups may still be on in your project \(projectID): anyone with Arc could create an account there. In the Firebase console, open Authentication, Settings, User actions, and turn off \"Enable create (sign-up)\". Or delete the project."
             }
             await signOut()
             switch error {
@@ -378,6 +408,9 @@ public final class SetupFlow: ObservableObject {
     /// Google lets the Email/Password provider be switched on only in the
     /// console. "Off" means wait; a failed request three times in a row stops.
     func waitForEmailSignIn() async throws {
+        // From here the user may switch on Email/Password sign-in, which
+        // allows sign-ups until Lifeboat has turned them off and checked.
+        signUpMayBeOpen = true
         var errors = 0
         let check: () async throws -> Bool = {
             switch await self.firebase.emailSignIn(projectID: self.projectID) {
@@ -537,6 +570,12 @@ public final class SetupFlow: ObservableObject {
             return false
         }
         try await ensureArcClosed()
+        // The saved copy must still be exactly what was written.
+        if let problem = exportProblem() {
+            setCloudCheck("The saved copy of the documents \(problem), so nothing was deleted.")
+            _ = await ask(.remoteManual)
+            return false
+        }
         screen = .working
         detail = "Deleting \(remoteCount) documents…"
         var deleteError: Error?
@@ -578,18 +617,15 @@ public final class SetupFlow: ObservableObject {
         return true
     }
 
-    /// Writes the documents, whole, into the private backup folder, and reads
-    /// the file back before anything is deleted.
+    /// Writes the documents, whole, into a new file in the private backup
+    /// folder (created exclusively, readable only by you), notes its SHA-256,
+    /// and reads it back before anything is deleted.
     func writeExport(_ docs: [RemoteDocument]) throws -> URL {
         let folder = URL(fileURLWithPath: pinnedBackup, isDirectory: true)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDir), isDir.boolValue else {
             throw Stop.failed("The backup folder is missing, so nothing was deleted.")
         }
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd_HHmmss"
-        let url = folder.appendingPathComponent("firestore-sidebar-\(f.string(from: Date())).json")
         var objects: [Any] = []
         for d in docs { objects.append(try JSONSerialization.jsonObject(with: d.json)) }
         let export: [String: Any] = [
@@ -600,18 +636,54 @@ public final class SetupFlow: ObservableObject {
             "documents": objects,
         ]
         let data = try JSONSerialization.data(withJSONObject: export, options: [.prettyPrinted, .sortedKeys])
-        guard FileManager.default.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
-            throw Stop.failed("Could not save a copy of the documents, so nothing was deleted.")
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd_HHmmss"
+        let stamp = f.string(from: Date())
+        var url: URL?
+        for n in 0..<20 {
+            let candidate = folder.appendingPathComponent("firestore-sidebar-\(stamp)\(n == 0 ? "" : "-\(n)").json")
+            let fd = open(candidate.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            if fd < 0 {
+                if errno == EEXIST { continue }
+                throw Stop.failed("Could not save a copy of the documents, so nothing was deleted.")
+            }
+            let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+            let synced = fsync(fd) == 0
+            close(fd)
+            guard written == data.count, synced else {
+                throw Stop.failed("Could not save a copy of the documents, so nothing was deleted.")
+            }
+            url = candidate
+            break
         }
-        // Read back: same count, names and update times, in order.
-        guard let back = try? Data(contentsOf: url),
-              let o = try? JSONSerialization.jsonObject(with: back) as? [String: Any],
+        guard let url else { throw Stop.failed("Could not save a copy of the documents, so nothing was deleted.") }
+        exportPath = url.path
+        exportDigest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        exportSize = data.count
+        // Read back: the same bytes, and the same documents.
+        guard exportProblem() == nil,
+              let o = try? JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
               let list = o["documents"] as? [[String: Any]], list.count == docs.count,
               zip(list, docs).allSatisfy({ $0["name"] as? String == $1.name && $0["updateTime"] as? String == $1.updateTime }) else {
             throw Stop.failed("The saved copy of the documents did not read back, so nothing was deleted.")
         }
         log.write("Saved \(docs.count) documents to \(url.path)")
         return url
+    }
+
+    /// nil when the export is still the regular file, readable only by you,
+    /// with exactly the bytes written; otherwise what is wrong with it.
+    func exportProblem() -> String? {
+        guard !exportPath.isEmpty else { return "is missing" }
+        var st = stat()
+        guard lstat(exportPath, &st) == 0 else { return errno == ENOENT ? "is missing" : "cannot be checked" }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return "is no longer a plain file" }
+        guard (st.st_mode & 0o777) == 0o600 else { return "has changed permissions" }
+        guard Int(st.st_size) == exportSize,
+              let data = FileManager.default.contents(atPath: exportPath) else { return "has changed" }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return digest == exportDigest ? nil : "has changed"
     }
 
     func setCloudCheck(_ what: String) {
@@ -700,12 +772,7 @@ public final class SetupFlow: ObservableObject {
         case .failed: log.write("End: failed (the reason is shown on screen)")
         default: log.write("End: \(s)")
         }
-        // What is left to do survives quitting: shown again at the next start.
-        // No secrets: a project ID, paths, and what to check.
-        if let u = unresolved {
-            try? FileManager.default.createDirectory(at: env.supportDir, withIntermediateDirectories: true)
-            try? Data(("From your last Lifeboat run (project \(projectID)):\n\n" + u).utf8).write(to: reminderFile)
-        }
+        persistUnresolved()
         log.flush()
         onFinish?(s)
     }
